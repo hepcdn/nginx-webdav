@@ -11,13 +11,18 @@
 ARG BASE_TAG="resty-1.31.8.1-cb221b1230c6"
 
 # Small C helper that runs filesystem operations with a mapped user's
-# effective credentials (see as_user.c). Built in a throwaway stage because
+# effective credentials (see as_user.c). test_as_user.c exercises it
+# directly (credential switch, path containment, fail-closed guard); a
+# failing test fails the image build. Built in a throwaway stage because
 # neither the thin app image nor the published base carries a compiler.
 FROM docker.io/almalinux:9 AS as_user_build
 RUN yum install -y gcc && yum clean all
 WORKDIR /usr/local/src
-COPY as_user.c ./
-RUN gcc -O2 -Wall -Wextra -shared -fPIC -o as_user.so as_user.c
+COPY as_user.c test_as_user.c ./
+RUN gcc -O2 -Wall -Wextra -shared -fPIC -o as_user.so as_user.c \
+    && gcc -O2 -Wall -Wextra -o test_as_user test_as_user.c as_user.c \
+    && ./test_as_user root \
+    && ./test_as_user nonroot
 
 FROM ghcr.io/hepcdn/nginx-webdav-base:${BASE_TAG}
 
@@ -49,6 +54,9 @@ COPY lua /etc/nginx/lua
 # Per-user file ownership helper (see as_user.c); loaded via ffi.load("as_user")
 # by lua/asuser.lua from the site lualib cpath.
 COPY --from=as_user_build /usr/local/src/as_user.so /usr/local/openresty/site/lualib/as_user.so
+# Shipped so the pytest suite can re-run the as_user.c unit tests in the
+# running image (see tests/test_user_ownership.py)
+COPY --from=as_user_build /usr/local/src/test_as_user /usr/local/bin/test_as_user
 
 COPY html /usr/local/openresty/nginx/html
 
