@@ -20,7 +20,7 @@ RUN yum install -y gcc && yum clean all
 WORKDIR /usr/local/src
 COPY as_user.c test_as_user.c ./
 RUN gcc -O2 -Wall -Wextra -shared -fPIC -o as_user.so as_user.c \
-    && gcc -O2 -Wall -Wextra -o test_as_user test_as_user.c as_user.c \
+    && gcc -O2 -Wall -Wextra -pthread -o test_as_user test_as_user.c as_user.c \
     && ./test_as_user root \
     && ./test_as_user nonroot
 
