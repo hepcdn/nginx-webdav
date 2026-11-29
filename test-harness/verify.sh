@@ -4,16 +4,22 @@
 #   2. mock IdP mints WLCG tokens
 #   3. gossip forms a 4-node cluster (every node sees 4/4 alive peers)
 #   4. WebDAV PUT/GET on node1 + TPC third-party copy node1 -> node2 + GET
+#   5. host port forwarding: the published ports (20443, 20081-20084)
+#      answer TLS handshakes from the host
 #
-# All HTTP runs INSIDE the compose network via the IdP container
-# (`docker exec hepcdn-idp` - or `podman exec hepcdn-idp` when
-# CONTAINER_RUNTIME=podman): the host's docker port publishing
-# intermittently refuses connections (multi-minute ECONNREFUSED windows),
-# while container-to-container traffic is stable. The docker-published
+# Steps 1-4 run INSIDE the compose network via the IdP container
+# (`docker exec hepcdn-idp`, or `podman exec` / `nerdctl exec` when
+# CONTAINER_RUNTIME=podman/nerdctl): container-to-container traffic is
+# the stable path, and it is the same path real cluster clients use.
+# Step 5 exercises the separate host-side forwarding layer (docker
+# daemon, podman machine, or Rancher Desktop's VM agent), which can be
+# wedged even while the in-cluster checks pass. The docker-published
 # ports (IdP 20443, nodes 20081-20084, all >20000 to avoid host service
 # conflicts) remain available for ad-hoc use.
 #
-# Runtime: docker by default; CONTAINER_RUNTIME=podman uses podman instead.
+# Runtime: docker by default; CONTAINER_RUNTIME=podman or =nerdctl uses
+# that runtime (e.g. nerdctl + "nerdctl compose" hosted in Rancher
+# Desktop) instead of docker.
 #
 # Authenticated HTTP goes through hepcdn_http.py (urllib). Tokens live in
 # ./run/tok (== /tok inside the IdP container), never in process argv:
@@ -26,14 +32,98 @@ cd "$(dirname "$0")"
 mkdir -p run/tok
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# Container runtime: docker by default; CONTAINER_RUNTIME=podman uses
-# podman (exec / compose logs) instead of docker.
+# Container runtime: docker by default; CONTAINER_RUNTIME=podman|nerdctl
+# uses that runtime (exec / compose logs) instead of docker.
 RUNTIME="${CONTAINER_RUNTIME:-docker}"
 case "$RUNTIME" in
-  docker|podman) ;;
-  *) fail "CONTAINER_RUNTIME must be 'docker' or 'podman' (got '$RUNTIME')" ;;
+  docker|podman|nerdctl) ;;
+  *) fail "CONTAINER_RUNTIME must be 'docker', 'podman' or 'nerdctl' (got '$RUNTIME')" ;;
 esac
 command -v "$RUNTIME" >/dev/null || fail "$RUNTIME not found in PATH"
+
+# Host port forwarding check (step 5): the published ports must accept a
+# TLS handshake from the host against the test CA. In-cluster health does
+# not prove this — the host-side forwarding layer (docker daemon, podman
+# machine, or Rancher Desktop's VM agent) can be wedged while everything
+# inside the compose network works. Returns 0 once all five ports
+# respond, 1 if any is still down after <timeout> seconds.
+probe_host_ports() {
+  local timeout="${1:-60}" fails
+  local deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    fails=$(python3 - <<'PYEOF'
+import socket, ssl
+ctx = ssl.create_default_context(cafile="certs/ca-bundle.pem")
+bad = []
+for name, port in [("idp", 20443)] + [(f"node{i}", 20080 + i) for i in range(1, 5)]:
+    try:
+        with socket.create_connection(("localhost", port), timeout=3) as s:
+            ctx.wrap_socket(s, server_hostname="localhost").close()
+    except Exception:
+        bad.append(f"{name}:{port}")
+print(" ".join(bad))
+PYEOF
+)
+    if [[ -z "$fails" ]]; then
+      return 0
+    fi
+    echo "    waiting for host forwarding: not yet reachable: $fails"
+    if (( $(date +%s) >= deadline )); then
+      echo "    still unreachable: $fails" >&2
+      return 1
+    fi
+    sleep 5
+  done
+}
+
+# Runtime-specific remediation for a broken host->published-port path.
+port_forwarding_hint() {
+  case "$RUNTIME" in
+    nerdctl)
+      { echo "  The containers work inside their own network, but the host cannot"
+        echo "  reach the published ports. With nerdctl hosted in Rancher Desktop,"
+        echo "  host port forwarding is done by RD's VM agent (lima hostagent),"
+        echo "  and a stuck agent silently stops forwarding (in-cluster traffic"
+        echo "  keeps working). Fix: fully quit and relaunch Rancher Desktop,"
+        echo "  then re-run ./verify.sh (or let rd-recover.sh do it: unset"
+        echo "  HARNESS_NO_RD_RESTART)."
+      } >&2
+      ;;
+    podman)
+      echo "  podman: is the podman machine running? (podman machine start)" >&2
+      ;;
+    *)
+      echo "  docker: published ports are served by the docker daemon;" >&2
+      echo "  restart it if it is wedged (this host's forwarding layer)." >&2
+      ;;
+  esac
+}
+
+# True when this is the nerdctl runtime on a Rancher Desktop host (rdctl in
+# PATH) and the user did not disable auto-recovery.
+can_auto_restart_rd() {
+  [[ "$RUNTIME" == "nerdctl" ]] || return 1
+  if [[ "${HARNESS_NO_RD_RESTART:-0}" == "1" ]]; then
+    echo "    (auto-restart disabled: HARNESS_NO_RD_RESTART=1)" >&2
+    return 1
+  fi
+  command -v rdctl >/dev/null 2>&1
+}
+
+# Probe the published ports; on failure on an RD host, restart Rancher
+# Desktop once (known hostagent fork-loop wedge) and probe again.
+check_host_ports() {
+  if probe_host_ports 60; then
+    return 0
+  fi
+  if can_auto_restart_rd; then
+    echo "    host forwarding wedged - restarting Rancher Desktop"
+    echo "    (known RD hostagent bug; escape: HARNESS_NO_RD_RESTART=1)"
+    bash rd-recover.sh restart && probe_host_ports 120
+  else
+    return 1
+  fi
+}
 
 # Run the helper inside the IdP container (in-cluster mode). Retries
 # transient failures; keeps stdout (results) and stderr (diagnostics)
@@ -55,19 +145,19 @@ runpy() {
 
 SRC1="https://node1:8080"   # in-cluster name, resolvable from node2 (TPC source)
 
-echo "==> 1/4 node health"
+echo "==> 1/5 node health"
 for i in 1 2 3 4; do
   body=$(runpy health $i) || fail "node$i not healthy (see: $RUNTIME compose logs node$i) - $body"
   [[ "$body" == OK\ * ]] || fail "node$i unexpected health body: $body"
   echo "  node$i: $body"
 done
 
-echo "==> 2/4 minting tokens from the mock IdP"
+echo "==> 2/5 minting tokens from the mock IdP"
 runpy mint hepcdn "storage.read:/ hepcdn.access" > /dev/null || fail "IdP /mint unreachable"
 runpy mint rw "openid offline_access storage.read:/ storage.create:/" > /dev/null || fail "IdP /mint unreachable (rw token)"
 echo "  minted hepcdn.access + read/create tokens (issuer https://idp:8443/)"
 
-echo "==> 3/4 cluster formation (every node must see 4/4 alive peers)"
+echo "==> 3/5 cluster formation (every node must see 4/4 alive peers)"
 ok=0
 for attempt in $(seq 1 30); do
   ok=0
@@ -84,7 +174,7 @@ done
 echo "  peer view reported by node1:"
 runpy gossip-view 1 hepcdn | sed 's/^/    /'
 
-echo "==> 4/4 WebDAV + TPC"
+echo "==> 4/5 WebDAV + TPC"
 FNAME="hello-$$-$RANDOM.txt"   # fresh name per run: PUT is always 201-created
 put=$(runpy put 1 /webdav/$FNAME rw "Hello, HEPCDN test cluster!" | head -1)
 [[ "$put" == "201" ]] || fail "PUT to node1 returned $put"
@@ -101,6 +191,14 @@ echo "  COPY node1 -> node2 (TPC) -> 202 accepted"
 got2=$(runpy get 2 /webdav/$FNAME rw)
 [[ "$got2" == "Hello, HEPCDN test cluster!" ]] || fail "GET from node2 returned: $got2"
 echo "  GET  node2 /webdav/$FNAME -> OK"
+
+echo "==> 5/5 host port forwarding (published ports from the host)"
+if check_host_ports; then
+  echo "  idp 20443 + node1..4 20081-20084 all reachable from the host"
+else
+  port_forwarding_hint
+  fail "host port forwarding failed: published ports unreachable from the host"
+fi
 
 echo
 echo "ALL CHECKS PASSED"

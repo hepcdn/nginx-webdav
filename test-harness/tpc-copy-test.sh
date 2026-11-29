@@ -13,6 +13,8 @@
 #   PAYLOAD_KB=32 ./tpc-copy-test.sh    # payload size in KiB (default 16, max 96)
 #   READY_TIMEOUT=300 ./tpc-copy-test.sh
 #   CONTAINER_RUNTIME=podman ./tpc-copy-test.sh   # podman + podman compose
+#   CONTAINER_RUNTIME=nerdctl ./tpc-copy-test.sh  # nerdctl + nerdctl compose
+#                                                  # (e.g. Rancher Desktop)
 #                                                  # instead of docker (default)
 #
 # Exit 0 = all copies verified, 1 = any failure.
@@ -31,20 +33,27 @@ MAX_PAYLOAD_KB=96   # payload travels as one process argument (128 KiB limit)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 now() { date +%s; }
 
-# Container runtime: docker by default; CONTAINER_RUNTIME=podman switches
-# to podman + "podman compose". It must match the runtime the cluster was
-# started with (fixed container names: hepcdn-idp, hepcdn-node1..4).
+# Container runtime: docker by default; CONTAINER_RUNTIME=podman|nerdctl
+# switches to that runtime + its compose subcommand. It must match the
+# runtime the cluster was started with (fixed container names:
+# hepcdn-idp, hepcdn-node1..4).
 RUNTIME="${CONTAINER_RUNTIME:-docker}"
 case "$RUNTIME" in
-  docker|podman) ;;
-  *) fail "CONTAINER_RUNTIME must be 'docker' or 'podman' (got '$RUNTIME')" ;;
+  docker|podman|nerdctl) ;;
+  *) fail "CONTAINER_RUNTIME must be 'docker', 'podman' or 'nerdctl' (got '$RUNTIME')" ;;
 esac
 
 # --- 0. prerequisites ----------------------------------------------------------
 for c in "$RUNTIME" openssl python3; do
   command -v "$c" >/dev/null || fail "required command not found: $c"
 done
-$RUNTIME compose version >/dev/null 2>&1 || fail "$RUNTIME compose not found (need the compose plugin: 'docker compose' or 'podman compose')"
+$RUNTIME compose version >/dev/null 2>&1 || fail "$RUNTIME compose not found (need the compose plugin: 'docker compose', 'podman compose' or 'nerdctl compose')"
+if [[ "$RUNTIME" == "nerdctl" ]]; then
+  # nerdctl talks to containerd directly (no dockerd): confirm it is up
+  # (`nerdctl ps` always queries the daemon; the RD wrapper fails
+  # cleanly when its VM is down).
+  nerdctl ps >/dev/null 2>&1 || fail "nerdctl cannot reach a containerd daemon (Rancher Desktop: start it with containerd integration; ensure ~/.rd/bin is in PATH)"
+fi
 [[ "$PAYLOAD_KB" =~ ^[0-9]+$ ]] && (( PAYLOAD_KB >= 1 )) || fail "PAYLOAD_KB must be a positive integer"
 (( PAYLOAD_KB <= MAX_PAYLOAD_KB )) || fail "PAYLOAD_KB too large (max $MAX_PAYLOAD_KB)"
 

@@ -1,4 +1,4 @@
-# HEPCDN test cluster (self-contained, docker/podman compose)
+# HEPCDN test cluster (self-contained, docker/podman/nerdctl compose)
 
 Four `hepcdn/nginx-webdav` storage gateways (`node1`..`node4`) federated as one
 gossip cluster, all trusting a single mock OIDC IdP and one self-signed test CA.
@@ -27,7 +27,7 @@ From this directory (`test-harness/`):
 ```sh
 ./setup.sh                   # generate CA + certs + per-node config, compose up --build (from ../nginx)
 python3 tests/test_idp.py    # mock IdP unit test: 53 checks (token endpoint, WLCG claims, RS256 sig, negatives)
-./verify.sh                  # health, token minting, 4/4 cluster formation, PUT/GET/TPC-COPY
+./verify.sh                  # health, token minting, 4/4 cluster formation, PUT/GET/TPC-COPY, host port forwarding
 ```
 
 The stack runs on **docker** by default. On a podman host, point every
@@ -38,26 +38,67 @@ export CONTAINER_RUNTIME=podman
 ./setup.sh
 ```
 
+The same flag selects **nerdctl** (`nerdctl compose`, against containerd
+directly — e.g. nerdctl hosted in Rancher Desktop):
+
+```sh
+export CONTAINER_RUNTIME=nerdctl
+./setup.sh
+```
+
 Tear down — removes the stack, the test images and all generated state
 (`certs/` incl. the test CA key, `config/`, `run/` incl. minted tokens):
 
 ```sh
 ./teardown.sh                # or: CONTAINER_RUNTIME=podman ./teardown.sh
+                             #      / CONTAINER_RUNTIME=nerdctl ./teardown.sh
 ./teardown.sh --keep-images  # keep the images (rebuild compiles OpenResty, ~2 min)
 ```
 
-(Partial teardown: `docker compose down -v` / `podman compose down -v`
-removes only the stack — containers, network, volumes — not the images or
-the generated state.)
+(Partial teardown: `docker compose down -v` / `podman compose down -v` /
+`nerdctl compose down -v` removes only the stack — containers, network,
+volumes — not the images or the generated state.)
+
+## Container runtimes
+
+| `CONTAINER_RUNTIME` | Engine | Notes |
+|---|---|---|
+| *(unset)* / `docker` | `docker compose` | default |
+| `podman` | `podman compose` | needs a running podman machine |
+| `nerdctl` | `nerdctl compose` | nerdctl + containerd directly (no dockerd); e.g. Rancher Desktop |
+
+`setup.sh` and `verify.sh` additionally verify that the **published ports
+are reachable from the host** (20443 IdP, 20081-20084 nodes, TLS against
+the test CA): in-cluster health does not prove that, because host-side
+port forwarding is a separate layer that can be wedged while everything
+inside the compose network works.
+
+**nerdctl / Rancher Desktop.** Rancher Desktop with containerd
+integration provides a ready containerd plus a `nerdctl` wrapper in
+`~/.rd/bin` (add it to `PATH`); the wrapper runs nerdctl inside RD's VM
+via `rdctl` and exits with a clear message if the VM is down. `setup.sh`
+pre-flights that containerd is reachable and fails early with the fix if
+not. The VM's nerdctl uses the `default` namespace (also plain nerdctl's
+default), so no extra flags are needed; elsewhere nerdctl honours
+`NERDCTL_HOST` / `NERDCTL_NAMESPACE` for other containerd instances.
+
+If the published-port check fails on this runtime, the usual cause is a
+stale/stuck RD VM agent (see the pitfall below). On an RD host the
+scripts then restart Rancher Desktop automatically via
+`rd-recover.sh` (bounded `rdctl shutdown` → app quit → kill orphaned
+`limactl` processes → relaunch → wait for containerd) and re-check.
+Set `HARNESS_NO_RD_RESTART=1` to opt out of the automatic restart and
+just get the failure.
 
 ## Layout
 
 | Path | Purpose |
 |---|---|
 | `docker-compose.yml` | idp + node1..node4 (shared image, per-node cert/config/volume) |
-| `setup.sh` | generates everything below, then `<runtime> compose up -d --build` (docker by default; `CONTAINER_RUNTIME=podman` for podman) |
-| `verify.sh` | end-to-end check (exit 0 = cluster fully functional); runs in-cluster via the IdP container |
+| `setup.sh` | generates everything below, then `<runtime> compose up -d --build` (docker by default; `CONTAINER_RUNTIME=podman`/`nerdctl` for those), then verifies host port forwarding |
+| `verify.sh` | end-to-end check (exit 0 = cluster fully functional); steps 1-4 in-cluster via the IdP container, step 5 host port forwarding |
 | `teardown.sh` | full teardown: `compose down -v` (containers/network/volumes) + image removal + generated state (`certs/`, `config/`, `run/`); `--keep-images` keeps the images |
+| `rd-recover.sh` | restarts Rancher Desktop to restore host port forwarding (used by `setup.sh`/`verify.sh` when the port check fails on an RD host) |
 | `hepcdn_http.py` | urllib HTTP helper (mint/health/gossip/put/get/copy); host or `IN_CLUSTER=1` mode |
 | `tests/test_idp.py` | standalone mock-IdP test (stdlib + optional `cryptography`), hits the live IdP on :20443 |
 | `mock-idp/` | mock OIDC IdP: `POST /token` (client_credentials, what the nodes call), `POST /mint` (test backdoor for client tokens), `GET /.well-known/openid-configuration` |
@@ -98,13 +139,22 @@ Per node (port 2008N): `/webdav/...` (WebDAV, COPY = TPC), `/webdav_health`,
   is a *client-side* artifact — the token, the IdP and the nodes are all
   fine. Always send tokens through `hepcdn_http.py` (urllib; tokens travel
   in files/memory, never argv).
-- **Host docker port publishing can be intermittently flaky** (multi-minute
-  ECONNREFUSED windows on published ports; container-to-container traffic is
-  unaffected). `verify.sh` therefore performs all HTTP inside the compose
-  network via `docker exec hepcdn-idp python3 /hepcdn_http.py`
-  (`IN_CLUSTER=1`), which is the same path real clients on the cluster use.
-  The published ports (all >20000) remain available for ad-hoc use when the
-  host proxy is healthy.
+- **Host port forwarding can be wedged independently of the cluster.**
+  Multi-minute ECONNREFUSED windows on the published ports while
+  container-to-container traffic is unaffected have been observed. On
+  Rancher Desktop the root cause is in lima's hostagent: its port
+  forwarding coprocesses can fall into a macOS fork/atfork-handler
+  infinite loop (pinned at 100% CPU), silently stopping forwarding of
+  new published ports; stale hostagent processes can even survive an app
+  quit. `verify.sh` therefore runs the functional checks inside the
+  compose network via `docker exec hepcdn-idp python3 /hepcdn_http.py`
+  (`IN_CLUSTER=1`) — the same path real cluster clients use — and
+  *separately* verifies the published ports from the host (step 5);
+  `setup.sh` does the same after `up`. When the port check fails on an
+  RD host, the scripts restart Rancher Desktop via `rd-recover.sh`
+  (opt out with `HARNESS_NO_RD_RESTART=1`) and re-check. The published
+  ports (all >20000) remain available for ad-hoc use when the host
+  forwarding layer is healthy.
 
 ## Notes
 
@@ -116,7 +166,7 @@ Per node (port 2008N): `/webdav/...` (WebDAV, COPY = TPC), `/webdav_health`,
 - Image tags are `hepcdn-test-nginx-webdav` / `hepcdn-test-idp` so this stack
   never collides with other nginx-webdav images on the host.
 - One runtime per cluster: container names are fixed (`hepcdn-idp`,
-  `hepcdn-node1..4`) and docker and podman do not share containers or
-  volumes, so tear the stack down with the runtime that started it before
-  switching `CONTAINER_RUNTIME` (a docker-started cluster is invisible to
-  podman compose, and vice versa).
+  `hepcdn-node1..4`) and the runtimes do not share containers or
+  volumes, so tear the stack down with the runtime that started it
+  before switching `CONTAINER_RUNTIME` (a docker-started cluster is
+  invisible to podman/nerdctl compose, and vice versa).

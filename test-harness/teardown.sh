@@ -13,9 +13,10 @@
 #        ./teardown.sh --keep-images   (skip image removal; the rebuild
 #                                       compiles OpenResty, ~2 min)
 #
-# Runtime: docker by default. Set CONTAINER_RUNTIME=podman to tear down a
-# cluster that podman started (it must match the runtime that started the
-# stack — fixed container names, no shared containers/volumes; see README).
+# Runtime: docker by default. Set CONTAINER_RUNTIME=podman or =nerdctl to
+# tear down a cluster that that runtime started (it must match the runtime
+# that started the stack — fixed container names, no shared
+# containers/volumes; see README).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -27,8 +28,8 @@ esac
 
 RUNTIME="${CONTAINER_RUNTIME:-docker}"
 case "$RUNTIME" in
-  docker|podman) ;;
-  *) echo "FAIL: CONTAINER_RUNTIME must be 'docker' or 'podman' (got '$RUNTIME')" >&2; exit 1 ;;
+  docker|podman|nerdctl) ;;
+  *) echo "FAIL: CONTAINER_RUNTIME must be 'docker', 'podman' or 'nerdctl' (got '$RUNTIME')" >&2; exit 1 ;;
 esac
 command -v "$RUNTIME" >/dev/null || { echo "FAIL: $RUNTIME not found in PATH" >&2; exit 1; }
 
