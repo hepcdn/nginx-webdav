@@ -41,6 +41,14 @@ case "$RUNTIME" in
 esac
 command -v "$RUNTIME" >/dev/null || fail "$RUNTIME not found in PATH"
 
+# The stack must already be up: verify checks, it does not build. Without
+# this probe a missing cluster surfaces as a confusing "node1 not healthy"
+# (docker exec fails with "no such container", which looks like a health
+# problem instead of "the stack was torn down").
+if ! $RUNTIME exec hepcdn-idp true >/dev/null 2>&1; then
+  fail "cluster is not up (no running hepcdn-idp container under $RUNTIME). Run ./setup.sh first, with the same CONTAINER_RUNTIME that started the stack - all checkouts of this harness share one cluster (fixed container names), so a teardown from any checkout removes it."
+fi
+
 # Host port forwarding check (step 5): the published ports must accept a
 # TLS handshake from the host against the test CA. In-cluster health does
 # not prove this — the host-side forwarding layer (docker daemon, podman
