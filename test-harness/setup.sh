@@ -93,6 +93,10 @@ done
 rm -f "$PUBKEY_FILE"
 
 # --- 3. bring the stack up -------------------------------------------------------
+# Create the token dir in user space before the first compose up: otherwise
+# the container runtime creates the missing bind source (./run/tok) as root
+# and the user cannot remove it later (teardown.sh).
+mkdir -p run/tok
 if $regen_certs; then
   # new CA means every container must reload certs/trust: full restart
   # (without -v, so storage volumes survive)

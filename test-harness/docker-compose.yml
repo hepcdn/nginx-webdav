@@ -15,7 +15,8 @@
 # Bring up:   ./setup.sh        (generates certs/configs, then compose up;
 #                                CONTAINER_RUNTIME=podman uses podman)
 # Verify:     ./verify.sh
-# Tear down:  docker compose down -v   (or: podman compose down -v)
+# Tear down:  ./teardown.sh     (stack + images + generated state;
+#                                CONTAINER_RUNTIME=podman uses podman)
 
 name: hepcdn-test
 

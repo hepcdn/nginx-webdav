@@ -48,6 +48,10 @@ $RUNTIME compose version >/dev/null 2>&1 || fail "$RUNTIME compose not found (ne
 [[ "$PAYLOAD_KB" =~ ^[0-9]+$ ]] && (( PAYLOAD_KB >= 1 )) || fail "PAYLOAD_KB must be a positive integer"
 (( PAYLOAD_KB <= MAX_PAYLOAD_KB )) || fail "PAYLOAD_KB too large (max $MAX_PAYLOAD_KB)"
 
+# Create run/tok in user space before any compose up (a missing bind source
+# would be created by the container runtime as root; see setup.sh).
+mkdir -p run/tok
+
 # --- 1. bring the cluster up ------------------------------------------------------
 if [[ "$SKIP_BUILD" == "1" ]]; then
   echo "==> SKIP_BUILD=1: $RUNTIME compose up -d (reusing existing image)"
@@ -58,7 +62,6 @@ else
 fi
 
 # --- 2. in-cluster HTTP helpers ----------------------------------------------------
-mkdir -p run/tok
 # Up to 3 attempts (transient startup failures). Returns the helper's exit code.
 runpy() {
   local errf out rc=1

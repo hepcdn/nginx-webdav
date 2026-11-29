@@ -38,11 +38,17 @@ export CONTAINER_RUNTIME=podman
 ./setup.sh
 ```
 
-Tear down (also deletes the storage volumes):
+Tear down — removes the stack, the test images and all generated state
+(`certs/` incl. the test CA key, `config/`, `run/` incl. minted tokens):
 
 ```sh
-docker compose down -v       # or: podman compose down -v (CONTAINER_RUNTIME=podman)
+./teardown.sh                # or: CONTAINER_RUNTIME=podman ./teardown.sh
+./teardown.sh --keep-images  # keep the images (rebuild compiles OpenResty, ~2 min)
 ```
+
+(Partial teardown: `docker compose down -v` / `podman compose down -v`
+removes only the stack — containers, network, volumes — not the images or
+the generated state.)
 
 ## Layout
 
@@ -51,6 +57,7 @@ docker compose down -v       # or: podman compose down -v (CONTAINER_RUNTIME=pod
 | `docker-compose.yml` | idp + node1..node4 (shared image, per-node cert/config/volume) |
 | `setup.sh` | generates everything below, then `<runtime> compose up -d --build` (docker by default; `CONTAINER_RUNTIME=podman` for podman) |
 | `verify.sh` | end-to-end check (exit 0 = cluster fully functional); runs in-cluster via the IdP container |
+| `teardown.sh` | full teardown: `compose down -v` (containers/network/volumes) + image removal + generated state (`certs/`, `config/`, `run/`); `--keep-images` keeps the images |
 | `hepcdn_http.py` | urllib HTTP helper (mint/health/gossip/put/get/copy); host or `IN_CLUSTER=1` mode |
 | `tests/test_idp.py` | standalone mock-IdP test (stdlib + optional `cryptography`), hits the live IdP on :20443 |
 | `mock-idp/` | mock OIDC IdP: `POST /token` (client_credentials, what the nodes call), `POST /mint` (test backdoor for client tokens), `GET /.well-known/openid-configuration` |
