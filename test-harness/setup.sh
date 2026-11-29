@@ -3,13 +3,26 @@
 # test-harness/; nodes are built from the repo's nginx/ by compose):
 #   1. generate the test CA + self-signed certs (idp, node1..node4)
 #   2. write per-node config.json (seed peers, issuer, IdP pubkey, client creds)
-#   3. start the stack: docker compose up -d --build
+#   3. start the stack: <runtime> compose up -d --build
 #
 # Usage: ./setup.sh [--force]   (--force regenerates certs)
+#
+# Runtime: docker by default. Set CONTAINER_RUNTIME=podman to run podman
+# (and "podman compose") instead of docker.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 FORCE="${1:-}"
+
+# Container runtime: docker by default; CONTAINER_RUNTIME=podman switches
+# every compose call below to its podman equivalent. One runtime per
+# cluster (fixed container names): tear it down before switching.
+RUNTIME="${CONTAINER_RUNTIME:-docker}"
+case "$RUNTIME" in
+  docker|podman) ;;
+  *) echo "FAIL: CONTAINER_RUNTIME must be 'docker' or 'podman' (got '$RUNTIME')" >&2; exit 1 ;;
+esac
+command -v "$RUNTIME" >/dev/null || { echo "FAIL: $RUNTIME not found in PATH" >&2; exit 1; }
 
 # --- 1. certificates ----------------------------------------------------------
 regen_certs=false
@@ -83,9 +96,9 @@ rm -f "$PUBKEY_FILE"
 if $regen_certs; then
   # new CA means every container must reload certs/trust: full restart
   # (without -v, so storage volumes survive)
-  docker compose down
+  $RUNTIME compose down
 fi
-echo "==> docker compose up -d --build"
-docker compose up -d --build
+echo "==> $RUNTIME compose up -d --build"
+$RUNTIME compose up -d --build
 echo
-docker compose ps
+$RUNTIME compose ps

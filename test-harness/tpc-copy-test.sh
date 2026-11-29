@@ -12,6 +12,8 @@
 #   SKIP_BUILD=1 ./tpc-copy-test.sh     # skip --build (reuse the existing image)
 #   PAYLOAD_KB=32 ./tpc-copy-test.sh    # payload size in KiB (default 16, max 96)
 #   READY_TIMEOUT=300 ./tpc-copy-test.sh
+#   CONTAINER_RUNTIME=podman ./tpc-copy-test.sh   # podman + podman compose
+#                                                  # instead of docker (default)
 #
 # Exit 0 = all copies verified, 1 = any failure.
 #
@@ -29,18 +31,27 @@ MAX_PAYLOAD_KB=96   # payload travels as one process argument (128 KiB limit)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 now() { date +%s; }
 
+# Container runtime: docker by default; CONTAINER_RUNTIME=podman switches
+# to podman + "podman compose". It must match the runtime the cluster was
+# started with (fixed container names: hepcdn-idp, hepcdn-node1..4).
+RUNTIME="${CONTAINER_RUNTIME:-docker}"
+case "$RUNTIME" in
+  docker|podman) ;;
+  *) fail "CONTAINER_RUNTIME must be 'docker' or 'podman' (got '$RUNTIME')" ;;
+esac
+
 # --- 0. prerequisites ----------------------------------------------------------
-for c in docker openssl python3; do
+for c in "$RUNTIME" openssl python3; do
   command -v "$c" >/dev/null || fail "required command not found: $c"
 done
-docker compose version >/dev/null 2>&1 || fail "docker compose plugin not found"
+$RUNTIME compose version >/dev/null 2>&1 || fail "$RUNTIME compose not found (need the compose plugin: 'docker compose' or 'podman compose')"
 [[ "$PAYLOAD_KB" =~ ^[0-9]+$ ]] && (( PAYLOAD_KB >= 1 )) || fail "PAYLOAD_KB must be a positive integer"
 (( PAYLOAD_KB <= MAX_PAYLOAD_KB )) || fail "PAYLOAD_KB too large (max $MAX_PAYLOAD_KB)"
 
 # --- 1. bring the cluster up ------------------------------------------------------
 if [[ "$SKIP_BUILD" == "1" ]]; then
-  echo "==> SKIP_BUILD=1: docker compose up -d (reusing existing image)"
-  docker compose up -d
+  echo "==> SKIP_BUILD=1: $RUNTIME compose up -d (reusing existing image)"
+  $RUNTIME compose up -d
 else
   echo "==> bringing the cluster up (./setup.sh)"
   ./setup.sh
@@ -53,7 +64,7 @@ runpy() {
   local errf out rc=1
   errf=$(mktemp)
   for _ in 1 2 3; do
-    out=$(docker exec hepcdn-idp env IN_CLUSTER=1 python3 /hepcdn_http.py "$@" 2>"$errf")
+    out=$($RUNTIME exec hepcdn-idp env IN_CLUSTER=1 python3 /hepcdn_http.py "$@" 2>"$errf")
     rc=$?
     [[ $rc -eq 0 ]] && break
     sleep 1
@@ -67,7 +78,7 @@ runpy() {
 runpy1() {
   local errf rc
   errf=$(mktemp)
-  docker exec hepcdn-idp env IN_CLUSTER=1 python3 /hepcdn_http.py "$@" 2>"$errf"
+  $RUNTIME exec hepcdn-idp env IN_CLUSTER=1 python3 /hepcdn_http.py "$@" 2>"$errf"
   rc=$?
   cat "$errf" >&2
   rm -f "$errf"
@@ -80,7 +91,7 @@ deadline=$(( $(now) + READY_TIMEOUT ))
 while :; do
   if runpy1 mint hepcdn "storage.read:/ hepcdn.access" >/dev/null 2>&1; then break; fi
   if (( $(now) >= deadline )); then
-    docker compose logs idp --tail=50 || true
+    $RUNTIME compose logs idp --tail=50 || true
     fail "IdP not ready within ${READY_TIMEOUT}s"
   fi
   sleep 2
@@ -98,7 +109,7 @@ while :; do
   done
   [[ $ok -eq 4 ]] && break
   if (( $(now) >= deadline )); then
-    docker compose logs --tail=40 || true
+    $RUNTIME compose logs --tail=40 || true
     fail "only $ok/4 nodes healthy after ${READY_TIMEOUT}s"
   fi
   sleep 2
@@ -116,7 +127,7 @@ while :; do
   echo "  $ok/4 nodes with the full peer view"
   [[ $ok -eq 4 ]] && break
   if (( $(now) >= deadline )); then
-    docker compose logs --tail=40 || true
+    $RUNTIME compose logs --tail=40 || true
     fail "cluster did not reach 4/4 within ${READY_TIMEOUT}s"
   fi
   sleep 2

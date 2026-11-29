@@ -2,7 +2,7 @@
 """Simple functional tests for the mock IdP (../mock-idp/app.py).
 
 Run against a running IdP (e.g. `docker compose up -d idp` from the project
-root), then:
+root, or `podman compose` with CONTAINER_RUNTIME=podman), then:
 
     python3 tests/test_idp.py            # or with a python that has `cryptography`
     IDP_URL=https://idp:8443 python3 tests/test_idp.py

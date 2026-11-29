@@ -1,4 +1,4 @@
-# HEPCDN test cluster (self-contained, docker compose)
+# HEPCDN test cluster (self-contained, docker/podman compose)
 
 Four `hepcdn/nginx-webdav` storage gateways (`node1`..`node4`) federated as one
 gossip cluster, all trusting a single mock OIDC IdP and one self-signed test CA.
@@ -30,10 +30,18 @@ python3 tests/test_idp.py    # mock IdP unit test: 53 checks (token endpoint, WL
 ./verify.sh                  # health, token minting, 4/4 cluster formation, PUT/GET/TPC-COPY
 ```
 
+The stack runs on **docker** by default. On a podman host, point every
+script at podman (and `podman compose`) with one flag:
+
+```sh
+export CONTAINER_RUNTIME=podman
+./setup.sh
+```
+
 Tear down (also deletes the storage volumes):
 
 ```sh
-docker compose down -v
+docker compose down -v       # or: podman compose down -v (CONTAINER_RUNTIME=podman)
 ```
 
 ## Layout
@@ -41,7 +49,7 @@ docker compose down -v
 | Path | Purpose |
 |---|---|
 | `docker-compose.yml` | idp + node1..node4 (shared image, per-node cert/config/volume) |
-| `setup.sh` | generates everything below, then `docker compose up -d --build` |
+| `setup.sh` | generates everything below, then `<runtime> compose up -d --build` (docker by default; `CONTAINER_RUNTIME=podman` for podman) |
 | `verify.sh` | end-to-end check (exit 0 = cluster fully functional); runs in-cluster via the IdP container |
 | `hepcdn_http.py` | urllib HTTP helper (mint/health/gossip/put/get/copy); host or `IN_CLUSTER=1` mode |
 | `tests/test_idp.py` | standalone mock-IdP test (stdlib + optional `cryptography`), hits the live IdP on :20443 |
@@ -100,3 +108,8 @@ Per node (port 2008N): `/webdav/...` (WebDAV, COPY = TPC), `/webdav_health`,
 - First image build compiles OpenResty (~2 min); later builds are fast.
 - Image tags are `hepcdn-test-nginx-webdav` / `hepcdn-test-idp` so this stack
   never collides with other nginx-webdav images on the host.
+- One runtime per cluster: container names are fixed (`hepcdn-idp`,
+  `hepcdn-node1..4`) and docker and podman do not share containers or
+  volumes, so tear the stack down with the runtime that started it before
+  switching `CONTAINER_RUNTIME` (a docker-started cluster is invisible to
+  podman compose, and vice versa).

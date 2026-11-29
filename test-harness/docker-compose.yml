@@ -12,9 +12,10 @@
 # via the CA bundle mounted over the image's lua_ssl_trusted_certificate
 # path (see nginx/conf.d/default.conf in the repo).
 #
-# Bring up:   ./setup.sh        (generates certs/configs, then compose up)
+# Bring up:   ./setup.sh        (generates certs/configs, then compose up;
+#                                CONTAINER_RUNTIME=podman uses podman)
 # Verify:     ./verify.sh
-# Tear down:  docker compose down -v
+# Tear down:  docker compose down -v   (or: podman compose down -v)
 
 name: hepcdn-test
 

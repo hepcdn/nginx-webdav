@@ -6,11 +6,14 @@
 #   4. WebDAV PUT/GET on node1 + TPC third-party copy node1 -> node2 + GET
 #
 # All HTTP runs INSIDE the compose network via the IdP container
-# (`docker exec hepcdn-idp`): the host's docker port publishing
+# (`docker exec hepcdn-idp` - or `podman exec hepcdn-idp` when
+# CONTAINER_RUNTIME=podman): the host's docker port publishing
 # intermittently refuses connections (multi-minute ECONNREFUSED windows),
 # while container-to-container traffic is stable. The docker-published
 # ports (IdP 20443, nodes 20081-20084, all >20000 to avoid host service
 # conflicts) remain available for ad-hoc use.
+#
+# Runtime: docker by default; CONTAINER_RUNTIME=podman uses podman instead.
 #
 # Authenticated HTTP goes through hepcdn_http.py (urllib). Tokens live in
 # ./run/tok (== /tok inside the IdP container), never in process argv:
@@ -23,6 +26,15 @@ cd "$(dirname "$0")"
 mkdir -p run/tok
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+# Container runtime: docker by default; CONTAINER_RUNTIME=podman uses
+# podman (exec / compose logs) instead of docker.
+RUNTIME="${CONTAINER_RUNTIME:-docker}"
+case "$RUNTIME" in
+  docker|podman) ;;
+  *) fail "CONTAINER_RUNTIME must be 'docker' or 'podman' (got '$RUNTIME')" ;;
+esac
+command -v "$RUNTIME" >/dev/null || fail "$RUNTIME not found in PATH"
+
 # Run the helper inside the IdP container (in-cluster mode). Retries
 # transient failures; keeps stdout (results) and stderr (diagnostics)
 # separate so callers see clean output.
@@ -30,7 +42,7 @@ runpy() {
   local errf out rc=1
   errf=$(mktemp)
   for _ in 1 2 3; do
-    out=$(docker exec hepcdn-idp env IN_CLUSTER=1 python3 /hepcdn_http.py "$@" 2>"$errf")
+    out=$($RUNTIME exec hepcdn-idp env IN_CLUSTER=1 python3 /hepcdn_http.py "$@" 2>"$errf")
     rc=$?
     [[ $rc -eq 0 ]] && break
     sleep 1
@@ -45,7 +57,7 @@ SRC1="https://node1:8080"   # in-cluster name, resolvable from node2 (TPC source
 
 echo "==> 1/4 node health"
 for i in 1 2 3 4; do
-  body=$(runpy health $i) || fail "node$i not healthy (see: docker compose logs node$i) - $body"
+  body=$(runpy health $i) || fail "node$i not healthy (see: $RUNTIME compose logs node$i) - $body"
   [[ "$body" == OK\ * ]] || fail "node$i unexpected health body: $body"
   echo "  node$i: $body"
 done
@@ -67,7 +79,7 @@ for attempt in $(seq 1 30); do
   [[ $ok -eq 4 ]] && break
   sleep 2
 done
-[[ $ok -eq 4 ]] || { docker compose logs --tail=50; fail "cluster did not form within 60s"; }
+[[ $ok -eq 4 ]] || { $RUNTIME compose logs --tail=50; fail "cluster did not form within 60s"; }
 
 echo "  peer view reported by node1:"
 runpy gossip-view 1 hepcdn | sed 's/^/    /'

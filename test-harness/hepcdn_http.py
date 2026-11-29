@@ -5,7 +5,8 @@ Two modes:
   host (default): talks to https://localhost:20443 (IdP) and
     https://localhost:20081..20084 (nodes) — the docker-published ports.
   IN_CLUSTER=1:   runs inside a container on the compose network (via
-    `docker exec hepcdn-idp`) and talks to https://idp:8443 and
+    `docker exec hepcdn-idp`, or `podman exec hepcdn-idp` with
+    CONTAINER_RUNTIME=podman) and talks to https://idp:8443 and
     https://node1..4:8080 directly, bypassing the host's docker-proxy.
     The host's docker port publishing intermittently refuses connections
     (ECONNREFUSED windows of minutes), while the container network is
