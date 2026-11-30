@@ -81,11 +81,14 @@ jobs:
         # incomplete and gets built in this run.
         id: base_check
         run: |
-          BASE_IMAGE=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[A-Z]' '[a-z]')/${{ env.BASE_IMAGE_NAME }}:${{ steps.base_tag.outputs.tag }}
+          # BASE_IMAGE is the repository reference WITHOUT a tag; each
+          # consumer appends its own tag (the published tag or the per-arch
+          # variants), so the reference is never assembled twice.
+          BASE_IMAGE=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[A-Z]' '[a-z]')/${{ env.BASE_IMAGE_NAME }}
           echo "BASE_IMAGE=$BASE_IMAGE" >> "$GITHUB_ENV"
           echo "BASE_TAG=${{ steps.base_tag.outputs.tag }}" >> "$GITHUB_ENV"
           COMPLETE=true
-          MANIFEST=$(docker manifest inspect --verbose "$BASE_IMAGE" 2>/dev/null || true)
+          MANIFEST=$(docker manifest inspect --verbose "$BASE_IMAGE:$BASE_TAG" 2>/dev/null || true)
           for arch in amd64 arm64; do
             echo "$MANIFEST" | grep -q "\"architecture\": \"$arch\"" || COMPLETE=false
           done
@@ -98,7 +101,7 @@ jobs:
         if: steps.base_check.outputs.complete == 'false' && (github.event_name == 'push' || github.event_name == 'release')
         run: |
           docker buildx build --builder multiarch --platform ${{ env.PLATFORMS }} \
-            -f nginx/openresty-base.dockerfile --tag "$BASE_IMAGE" \
+            -f nginx/openresty-base.dockerfile --tag "$BASE_IMAGE:$BASE_TAG" \
             --provenance=true --push ./nginx
 
       - name: Load base image locally
