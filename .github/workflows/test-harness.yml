@@ -42,6 +42,10 @@ jobs:
       - name: TPC copy test (setup + readiness wait + copy node1->node2->node3)
         run: bash test-harness/tpc-copy-test.sh
 
+      - name: Full e2e verification (health, auth, gossip, WebDAV+TPC, host ports)
+        working-directory: test-harness
+        run: bash verify.sh
+
       - name: Tear down cluster
         if: always()
         working-directory: test-harness
