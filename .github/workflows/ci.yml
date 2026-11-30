@@ -33,5 +33,27 @@ jobs:
       - name: Setup test environment
         run: python -m pip install -r tests/requirements.txt
 
+      - name: Compute base image tag
+        # Tag = version arg + short hash of the base Dockerfile, so it is a
+        # pure function of the base contents (see cd.yml, which publishes the
+        # base image under this tag on push to main / release).
+        id: base_tag
+        run: |
+          RESTY_VERSION=$(sed -n 's/^ARG RESTY_VERSION="\([^"]*\)".*/\1/p' nginx/openresty-base.dockerfile)
+          [ -n "$RESTY_VERSION" ] || { echo "could not parse RESTY_VERSION from nginx/openresty-base.dockerfile" >&2; exit 1; }
+          echo "tag=resty-${RESTY_VERSION}-$(sha256sum nginx/openresty-base.dockerfile | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: Build or pull base image
+        # The pytest suite builds the thin application image, which needs the
+        # prebuilt OpenResty base. Pull it when the tag is in the registry;
+        # otherwise build it locally (CI never publishes the base — CD does
+        # that).
+        run: |
+          BASE_IMAGE=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[A-Z]' '[a-z]')/nginx-webdav-base:${{ steps.base_tag.outputs.tag }}
+          echo "BASE_TAG=${{ steps.base_tag.outputs.tag }}" >> "$GITHUB_ENV"
+          if ! docker manifest inspect "$BASE_IMAGE" >/dev/null 2>&1; then
+            docker build -f nginx/openresty-base.dockerfile --tag "$BASE_IMAGE" ./nginx
+          fi
+
       - name: Test package
         run: python -m pytest

@@ -1,5 +1,6 @@
 import base64
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -244,11 +245,31 @@ def build_container():
     # Make sure we are in the right place: one up from tests/
     assert os.getcwd() == os.path.dirname(os.path.dirname(__file__))
 
-    # Build podman container
+    # Build podman container on top of the prebuilt OpenResty base image.
+    # The base tag is exported by the CI/CD workflows when they build the
+    # base locally; otherwise derive it from the base Dockerfile (same
+    # formula as the workflows: resty-<RESTY_VERSION>-<sha256[:12]>).
+    base_tag = os.environ.get("BASE_TAG")
+    if not base_tag:
+        base_path = os.path.join("nginx", "openresty-base.dockerfile")
+        with open(base_path, "rb") as f:
+            base_hash = hashlib.sha256(f.read()).hexdigest()[:12]
+        resty_version = None
+        with open(base_path) as f:
+            for line in f:
+                if line.startswith('ARG RESTY_VERSION="'):
+                    resty_version = line.split('"')[1]
+                    break
+        if not resty_version:
+            raise RuntimeError("could not parse RESTY_VERSION from " + base_path)
+        base_tag = "resty-%s-%s" % (resty_version, base_hash)
+
     subprocess.check_call(
         [
             "podman",
             "build",
+            "--build-arg",
+            "BASE_TAG=" + base_tag,
             "--build-arg",
             "VERSION=0.0.0dev",
             "-t",

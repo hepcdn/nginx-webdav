@@ -30,19 +30,48 @@ jobs:
         id-token: write
     env:
       IMAGE_NAME: "nginx-webdav"
-    
+      BASE_IMAGE_NAME: "nginx-webdav-base"
+
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Build image
+      - name: Compute base image tag
+        # Tag = version arg + short hash of the base Dockerfile, so it is a
+        # pure function of the base contents: a run pulls the base when the
+        # tag exists and rebuilds it only when the base file (or its version
+        # args) changed.
+        id: base_tag
         run: |
-          VERSION=$(echo "${{ github.ref }}" | sed -e 's,.*/\(.*\),\1,')
-          docker build -f nginx/nginx.dockerfile --build-arg VERSION=$VERSION --tag $IMAGE_NAME --label "runnumber=${GITHUB_RUN_ID}" ./nginx
+          RESTY_VERSION=$(sed -n 's/^ARG RESTY_VERSION="\([^"]*\)".*/\1/p' nginx/openresty-base.dockerfile)
+          [ -n "$RESTY_VERSION" ] || { echo "could not parse RESTY_VERSION from nginx/openresty-base.dockerfile" >&2; exit 1; }
+          echo "tag=resty-${RESTY_VERSION}-$(sha256sum nginx/openresty-base.dockerfile | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: Build or pull base image
+        run: |
+          BASE_IMAGE=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[A-Z]' '[a-z]')/${{ env.BASE_IMAGE_NAME }}:${{ steps.base_tag.outputs.tag }}
+          echo "BASE_TAG=${{ steps.base_tag.outputs.tag }}" >> "$GITHUB_ENV"
+          echo "BASE_IMAGE=$BASE_IMAGE" >> "$GITHUB_ENV"
+          if ! docker manifest inspect "$BASE_IMAGE" >/dev/null 2>&1; then
+            docker build -f nginx/openresty-base.dockerfile --tag "$BASE_IMAGE" ./nginx
+          fi
 
       - name: Log in to registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Push base image
+        # Publish the base so later runs (and the thin image build) only pull
+        # it. PR builds from forks have a read-only token and skip this: they
+        # built the base locally into the runner's daemon, which is enough for
+        # this run.
+        if: github.event_name == 'push' || github.event_name == 'release'
+        run: docker push "$BASE_IMAGE"
+
+      - name: Build image
+        run: |
+          VERSION=$(echo "${{ github.ref }}" | sed -e 's,.*/\(.*\),\1,')
+          docker build -f nginx/nginx.dockerfile --build-arg BASE_TAG=$BASE_TAG --build-arg VERSION=$VERSION --tag $IMAGE_NAME --label "runnumber=${GITHUB_RUN_ID}" ./nginx
 
       - name: Tag image
         id: tag_image

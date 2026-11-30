@@ -1,56 +1,18 @@
-# Heavily based on https://github.com/openresty/docker-openresty/blob/master/alma/Dockerfile
-FROM docker.io/almalinux:9 as build
-
-ARG RESTY_VERSION="1.31.8.1"
-ARG RESTY_LUAROCKS_VERSION="3.13.0"
-# TODO: arch specific build
-
-WORKDIR /usr/local/src
-
-RUN yum groupinstall -y "Development Tools" \
-    && yum install -y pcre-devel openssl-devel
-
-COPY set-default-verify-dir.patch .
-
-RUN curl -Ol https://openresty.org/download/openresty-${RESTY_VERSION}.tar.gz \
-    && tar -xzf openresty-${RESTY_VERSION}.tar.gz \
-    && cd openresty-${RESTY_VERSION} \
-    && patch bundle/nginx-1.31.8/src/event/ngx_event_openssl.c ../set-default-verify-dir.patch \
-    && ./configure \
-        --prefix=/usr/local/openresty \
-        --with-pcre-jit \
-        --with-http_v2_module \
-        --with-http_v3_module \
-        -j2 \
-    && make -j$(nproc 2>/dev/null || echo 2) \
-    && make install \
-    && cd .. \
-    && curl -fSL https://luarocks.github.io/luarocks/releases/luarocks-${RESTY_LUAROCKS_VERSION}.tar.gz -o luarocks-${RESTY_LUAROCKS_VERSION}.tar.gz \
-    && tar xzf luarocks-${RESTY_LUAROCKS_VERSION}.tar.gz \
-    && cd luarocks-${RESTY_LUAROCKS_VERSION} \
-    && ./configure \
-        --prefix=/usr/local/openresty/luajit \
-        --with-lua=/usr/local/openresty/luajit \
-        --with-lua-include=/usr/local/openresty/luajit/include/luajit-2.1 \
-    && make build \
-    && make install
-
-RUN /usr/local/openresty/luajit/bin/luarocks install luaposix
-
-RUN /usr/local/openresty/luajit/bin/luarocks install lua-resty-openidc
-
-RUN /usr/local/openresty/luajit/bin/luarocks install lua-zlib
-
-FROM docker.io/almalinux:9
-
-RUN yum install -y pcre openssl zlib dnsmasq epel-release libuv \
-    && yum clean all
-
-COPY --from=build /usr/local/openresty /usr/local/openresty
+# Thin application image: copies the nginx configuration and Lua code on top
+# of the prebuilt OpenResty base (openresty-base.dockerfile). The base
+# contains the compiled OpenResty, LuaRocks and the Lua modules, and is
+# published separately as ghcr.io/hepcdn/nginx-webdav-base — so building this
+# image takes seconds when the base is already in the registry, instead of
+# recompiling OpenResty from source.
+#
+# BASE_TAG is always passed explicitly by the CI/CD workflows (derived from
+# openresty-base.dockerfile). The default below is the tag of the current
+# base file, for local/dev builds after that base has been published.
+ARG BASE_TAG="resty-1.31.8.1-169e7da38d64"
+FROM ghcr.io/hepcdn/nginx-webdav-base:${BASE_TAG}
 
 ARG VERSION="0.0.1"
 ENV VERSION=${VERSION}
-
 
 ENV PATH=$PATH:/usr/local/openresty/luajit/bin:/usr/local/openresty/nginx/sbin:/usr/local/openresty/bin
 
