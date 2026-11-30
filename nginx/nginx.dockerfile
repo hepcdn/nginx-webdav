@@ -8,7 +8,7 @@
 # BASE_TAG is always passed explicitly by the CI/CD workflows (derived from
 # openresty-base.dockerfile). The default below is the tag of the current
 # base file, for local/dev builds after that base has been published.
-ARG BASE_TAG="resty-1.31.8.1-169e7da38d64"
+ARG BASE_TAG="resty-1.31.8.1-cb221b1230c6"
 FROM ghcr.io/hepcdn/nginx-webdav-base:${BASE_TAG}
 
 ARG VERSION="0.0.1"
