@@ -16,7 +16,10 @@ FROM docker.io/almalinux:9 as build
 
 ARG RESTY_VERSION="1.31.8.1"
 ARG RESTY_LUAROCKS_VERSION="3.13.0"
-# TODO: arch specific build
+# This file is built unchanged for every platform the CD workflow targets
+# (linux/amd64 and linux/arm64, the latter under QEMU) and published under
+# one tag as a multi-arch manifest list — no arch-specific content needed
+# here (all packages and the from-source build are arch-neutral).
 
 WORKDIR /usr/local/src
 
