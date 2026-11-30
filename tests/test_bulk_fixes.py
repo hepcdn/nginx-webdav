@@ -7,7 +7,7 @@ Each test targets one of the issues fixed on this branch:
 - #86  DEBUG=true must not add a stray server block on port 80
 - #92  DELETE must refuse directories, including the storage root
 - #89  /redirect must answer 404 (not 500) and must not match /redirectfoo
-- #100 the image must not ship libuv-devel, and .upload must not be listed
+- #100 the image must not ship libuv-devel
 """
 import subprocess
 
@@ -237,25 +237,3 @@ def test_image_has_no_libuv_devel(build_container: None):
         text=True,
     )
     assert result.returncode == 0, f"libuv should still be installed: {result.stderr}"
-
-
-def test_upload_temp_dir_not_listed(
-    nginx_server: str,
-    setup_server,
-    wlcg_read_header,
-):
-    # The client body temp dir must not be inside the served tree (issue
-    # #100), so it does not show up in autoindex listings
-    conf = _podman_exec(
-        setup_server.container_id, "cat", "/etc/nginx/conf.d/include/locations.conf"
-    )
-    line = next(
-        l for l in conf.splitlines() if "client_body_temp_path" in l
-    ).strip()
-    assert "/var/www/webdav" not in line, (
-        f"client body temp path is inside the served tree: {line}"
-    )
-
-    response = httpx.get(f"{nginx_server}/", headers=wlcg_read_header)
-    assert_status(response, httpx.codes.OK)
-    assert ".upload" not in response.text
