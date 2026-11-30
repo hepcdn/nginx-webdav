@@ -44,15 +44,17 @@ jobs:
           echo "tag=resty-${RESTY_VERSION}-$(sha256sum nginx/openresty-base.dockerfile | cut -c1-12)" >> "$GITHUB_OUTPUT"
 
       - name: Build or pull base image
-        # The pytest suite builds the thin application image, which needs the
-        # prebuilt OpenResty base. Pull it when the tag is in the registry;
-        # otherwise build it locally (CI never publishes the base — CD does
-        # that).
+        # The pytest suite builds the thin application image with podman, so
+        # the base must be available to PODMAN, not just docker (separate
+        # image stores). Pull it when the tag is in the registry (anonymous
+        # pull works once the base is public); otherwise build it into
+        # podman's storage so the suite's build finds it locally. CI never
+        # publishes the base — CD does that.
         run: |
           BASE_IMAGE=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[A-Z]' '[a-z]')/nginx-webdav-base:${{ steps.base_tag.outputs.tag }}
           echo "BASE_TAG=${{ steps.base_tag.outputs.tag }}" >> "$GITHUB_ENV"
-          if ! docker manifest inspect "$BASE_IMAGE" >/dev/null 2>&1; then
-            docker build -f nginx/openresty-base.dockerfile --tag "$BASE_IMAGE" ./nginx
+          if ! podman pull "$BASE_IMAGE" >/dev/null 2>&1; then
+            podman build -f nginx/openresty-base.dockerfile --tag "$BASE_IMAGE" ./nginx
           fi
 
       - name: Test package
