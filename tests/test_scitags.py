@@ -306,7 +306,6 @@ def test_upload_and_download_fireflied(scitags_env, wlcg_create_header,
     env = scitags_env
     url, watcher = env["url"], env["watcher"]
     payload = b"firefly upload payload" * 500  # 10000 bytes
-    name = f"firefly-{uuid.uuid4().hex}.dat"
 
     # Registry warm-up happens asynchronously in the init_worker timer:
     # retry until the emitter produces.
@@ -314,22 +313,29 @@ def test_upload_and_download_fireflied(scitags_env, wlcg_create_header,
         return (watcher.select("start", activity=2)
                 and watcher.select("end", activity=2))
 
-    def dump_logs():
-        import pathlib, subprocess as _sp
-        pathlib.Path("/tmp/scitags-debug.log").write_text(
-            _sp.check_output(["podman", "logs", env["container_id"]],
-                             stderr=_sp.STDOUT).decode())
+    def container_logs_tail(n=3000):
+        import subprocess as _sp
+        logs = _sp.check_output(["podman", "logs", env["container_id"]],
+                                stderr=_sp.STDOUT).decode()
+        return logs[-n:]
 
-    r = httpx.put(f"{url}/{name}", content=payload,
-                  headers=wlcg_create_header, timeout=30)
-    if r.status_code not in (201, 204):
-        dump_logs()
-    assert r.status_code in (201, 204), r.text
-    # Registry warm-up happens asynchronously in the init_worker timer.
-    watcher.poll(timeout=15, until=upload_pair)
-    if not upload_pair(watcher.fireflies):
-        dump_logs()
-    assert upload_pair(watcher.fireflies), "no upload fireflies (see /tmp/scitags-debug.log)"
+    # Registry/collector bootstrap happens asynchronously in the init_worker
+    # timer (fast-retrying). Requests before it completes are deliberately
+    # not fireflied (fail-closed), so re-PUT until the emitter produces.
+    got = None
+    name = None
+    for attempt in range(8):
+        name = f"firefly-{uuid.uuid4().hex}.dat"
+        r = httpx.put(f"{url}/{name}", content=payload,
+                      headers=wlcg_create_header, timeout=30)
+        assert r.status_code in (201, 204), r.text
+        watcher.poll(timeout=6, until=upload_pair)
+        if upload_pair(watcher.fireflies):
+            got = True
+            break
+        time.sleep(1)
+    assert got, ("no upload fireflies after 8 attempts; container log tail:\n"
+                 + container_logs_tail())
 
     end = watcher.select("end", activity=2)[-1]
     assert end["context"]["experiment-id"] == 3

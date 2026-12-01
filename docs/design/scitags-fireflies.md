@@ -254,6 +254,11 @@ Stardust SciTags dashboard (the end-to-end proof, as in DC24) → sites opt in.
 - The shared-dict flow key and its parser must agree on the
   `proto|ip:port|ip:port` shape; splitting each half on the *last* colon
   keeps it IPv6-safe.
+- The initial registry/collector bootstrap retries every 10 s (worker-0 timer)
+  until both are available: container start can race host networking, and the
+  steady-state refresh interval is hours. A transient empty DNS answer never
+  overwrites a good collector cache. Requests before bootstrap complete are
+  not fireflied (fail-closed) — tests therefore re-PUT until emission starts.
 - The `resty.dns.resolver` bundled in the image indexes `nameservers`
   positionally (`{host, port}`), not with `{address = …}` keys.
 

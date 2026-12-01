@@ -249,8 +249,9 @@ function M.refresh_collector_ips(premature)
             end
         end
     end
-    set_collector_ips(out)
-    if #out == 0 then
+    if #out > 0 then
+        set_collector_ips(out)
+    else
         log_once("no_ips", "scitags: enabled but no collector addresses resolved; ",
                  "fireflies are skipped until resolution succeeds")
     end
@@ -818,10 +819,24 @@ function M.init_worker()
     local c = cfg()
     local refresh = c.registry_refresh or 12 -- hours
     if ngx.worker.id() == 0 then
-        local ok, err = ngx.timer.at(0, function(p)
-            M.refresh_registry(p)
-            M.refresh_collector_ips(p)
-        end)
+        -- Bootstrap with fast retries until both the registry and the
+        -- collector IPs are available: at startup the registry or DNS may
+        -- not be reachable yet (container start races host networking), and
+        -- the steady-state refresh interval is measured in hours.
+        local function bootstrap_tick(premature)
+            if premature or not M.enabled() then return end
+            M.refresh_registry(premature)
+            M.refresh_collector_ips(premature)
+            local ready = ngx.shared.scitags:get("registry") ~= nil
+                and #M.collector_ips() > 0
+            if not ready then
+                local ok, err = ngx.timer.at(10, bootstrap_tick)
+                if not ok then
+                    ngx.log(ngx.ERR, "scitags: failed to create bootstrap retry timer: ", err)
+                end
+            end
+        end
+        local ok, err = ngx.timer.at(0, bootstrap_tick)
         if not ok then
             ngx.log(ngx.ERR, "scitags: failed to create initial timer: ", err)
         end
