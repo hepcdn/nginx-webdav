@@ -68,6 +68,10 @@ class MockIdP:
         See:
         https://github.com/WLCG-AuthZ-WG/common-jwt-profile/blob/master/profile.md
         for a description of the profile.
+
+        aud uses the RFC 2606 placeholder https://fake-iam.example.org instead
+        of the real WLCG audience identifier so test tokens can never be
+        mistaken for genuine WLCG tokens (the gateway does not validate aud).
         """
         if client_id not in self.client_credentials:
             raise ValueError(f"Unknown client_id: {client_id}")
@@ -77,7 +81,7 @@ class MockIdP:
         token = {
             "wlcg.ver": "1.0",
             "sub": sub,
-            "aud": "https://wlcg.cern.ch/jwt/v1/any",
+            "aud": "https://fake-iam.example.org/jwt/v1/any",
             "nbf": not_before,
             "scope": scope,
             "iss": self.iss,

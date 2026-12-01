@@ -14,8 +14,8 @@ runtime:
 
 Tokens follow the WLCG common JWT profile (RS256):
   https://github.com/WLCG-AuthZ-WG/common-jwt-profile
-(same claim set as MockIdP.make_wlcg_token in the repo's tests/conftest.py,
-except aud: we use the RFC 2606 placeholder domain example.org instead of the
+(same claim set as MockIdP.make_wlcg_token in the repo's tests/conftest.py;
+aud is the RFC 2606 placeholder https://fake-iam.example.org instead of the
 real WLCG audience identifier — the gateway does not validate aud, so nothing
 in the cluster cares, and the harness never mints tokens that impersonate a
 real WLCG issuer).
