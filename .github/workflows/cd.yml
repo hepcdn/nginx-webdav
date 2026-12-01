@@ -85,10 +85,17 @@ jobs:
           # consumer appends its own tag (the published tag or the per-arch
           # variants), so the reference is never assembled twice.
           BASE_IMAGE=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[A-Z]' '[a-z]')/${{ env.BASE_IMAGE_NAME }}
+          # BASE_TAG must be a shell variable in THIS step: $GITHUB_ENV only
+          # takes effect in subsequent steps, so writing it there and reading
+          # it here inspected "<repo>:" — an invalid ref whose error was
+          # swallowed below, making every run rebuild the base.
+          BASE_TAG="${{ steps.base_tag.outputs.tag }}"
           echo "BASE_IMAGE=$BASE_IMAGE" >> "$GITHUB_ENV"
-          echo "BASE_TAG=${{ steps.base_tag.outputs.tag }}" >> "$GITHUB_ENV"
+          echo "BASE_TAG=$BASE_TAG" >> "$GITHUB_ENV"
           COMPLETE=true
-          MANIFEST=$(docker manifest inspect --verbose "$BASE_IMAGE:$BASE_TAG" 2>/dev/null || true)
+          # Stderr stays on the step log: a missing tag or a broken ref then
+          # leaves a trace instead of silently reading as "incomplete".
+          MANIFEST=$(docker manifest inspect --verbose "$BASE_IMAGE:$BASE_TAG" || true)
           for arch in amd64 arm64; do
             echo "$MANIFEST" | grep -q "\"architecture\": \"$arch\"" || COMPLETE=false
           done
