@@ -88,7 +88,7 @@ def check_token(name, token, expect_sub, expect_client_id, expect_scope):
     claims = {
         "wlcg.ver": "1.0",
         "sub": expect_sub,
-        "aud": "https://wlcg.cern.ch/jwt/v1/any",
+        "aud": "https://fake-iam.example.org/jwt/v1/any",
         "scope": expect_scope,
         "iss": ISSUER,
         "client_id": expect_client_id,

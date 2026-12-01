@@ -116,6 +116,9 @@ just get the failure.
   embedded in each node's `config.json`; the node's gossip timer refreshes its
   own `storage.read:/ hepcdn.access` token from the IdP every ~10 min via the
   `client_credentials` grant (client `hepcdn` / `hepcdn-secret`).
+- The tokens' `aud` uses the RFC 2606 placeholder `https://fake-iam.example.org/jwt/v1/any`
+  rather than the real WLCG audience identifier, so harness tokens can never be
+  mistaken for real WLCG tokens (the gateway does not validate `aud`).
 
 ## Endpoints (from the host)
 
