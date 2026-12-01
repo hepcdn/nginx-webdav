@@ -496,44 +496,57 @@ def _validator_logs(name):
         ["podman", "logs", name], stderr=subprocess.STDOUT).decode()
 
 
-def _container_ip(name):
-    out = subprocess.check_output([
-        "podman", "inspect", "-f",
-        "{{range $k, $v := .NetworkSettings.Networks}}"
-        "{{if $v.IPAddress}}{{print $v.IPAddress \"\\n\"}}{{end}}{{end}}",
-        name]).decode()
-    ips = [ln.strip() for ln in out.splitlines() if ln.strip()]
-    assert ips, f"no container IP for {name}"
-    return ips[0]
+def _container_ip(name, network=None):
+    out = subprocess.check_output(["podman", "inspect", name]).decode()
+    nets = (json.loads(out)[0].get("NetworkSettings", {}) or {}).get(
+        "Networks") or {}
+    for key in ([network] if network else []) + list(nets):
+        ip = (nets.get(key) or {}).get("IPAddress")
+        if ip:
+            return ip
+    raise AssertionError(f"no container IP for {name} (networks: {list(nets)})")
+
+
+FF_NET = "ff-fireflies"
 
 
 @pytest.fixture(scope="module")
 def validator_env(build_container, oidc_mock_idp):
     """Validator container + gateway container pointed at it.
 
-    Delivery is gateway-IP -> validator-IP over the container bridge (the
-    gateway's collector is the validator's container IP). Host-published
-    ports are deliberately NOT used: they bind loopback only, and
-    container->172.17.0.1:published traffic matches nothing.
+    Both sit on a dedicated bridge network and the gateway's collector is
+    the validator's IP there. A user-defined bridge is required, not the
+    default network: rootless podman >=5 backs the default with pasta,
+    which gives no inter-container routing (and no IPAddress in inspect).
+    Host-published ports are also unusable — they bind host loopback only,
+    so container->172.17.0.1:published traffic matches nothing.
     """
     _remove_container("nginx-firefly-validator")
+    subprocess.run(["podman", "network", "rm", FF_NET], capture_output=True)
+    subprocess.check_call(["podman", "network", "create", FF_NET],
+                          stdout=subprocess.DEVNULL)
     here = os.path.abspath("tests")
     subprocess.check_output([
         "podman", "run", "-d", "--name", "nginx-firefly-validator",
+        "--network", FF_NET,
         "-v", f"{here}/firefly_validator.conf:/validator.conf:ro",
         "-v", f"{here}/firefly_validator.lua:/validator.lua:ro",
         "--entrypoint", "/usr/local/openresty/nginx/sbin/nginx",
         "nginx-webdav", "-c", "/validator.conf",
     ], stderr=subprocess.PIPE)
 
-    for _ in range(50):
-        try:
-            validator_ip = _container_ip("nginx-firefly-validator")
-            break
-        except AssertionError:
-            time.sleep(0.2)
-    else:
-        raise RuntimeError("validator container got no IP")
+    try:
+        for _ in range(50):
+            try:
+                validator_ip = _container_ip("nginx-firefly-validator", FF_NET)
+                break
+            except AssertionError:
+                time.sleep(0.2)
+        else:
+            raise RuntimeError("validator container got no IP")
+    except RuntimeError:
+        subprocess.run(["podman", "network", "rm", FF_NET], capture_output=True)
+        raise
 
     httpd = _make_httpd()
     reg_port = httpd.server_address[1]
@@ -544,6 +557,9 @@ def validator_env(build_container, oidc_mock_idp):
                           {"collectors": [f"{validator_ip}:10514"]})
     gw_id, gw_port = _run_container(config, config_path,
                                     "nginx-scitags-xcontainer")
+    # second interface: the gateway reaches the validator over FF_NET while
+    # keeping host.docker.internal (registry fixture, IdP) via its default
+    subprocess.check_call(["podman", "network", "connect", FF_NET, gw_id])
     try:
         yield {
             "url": f"http://localhost:{gw_port}/webdav",
@@ -555,6 +571,7 @@ def validator_env(build_container, oidc_mock_idp):
     finally:
         _remove_container("nginx-scitags-xcontainer")
         _remove_container("nginx-firefly-validator")
+        subprocess.run(["podman", "network", "rm", FF_NET], capture_output=True)
         try:
             os.remove(config_path)
         except FileNotFoundError:
