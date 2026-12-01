@@ -156,6 +156,42 @@ Fire-and-forget, like the checksum data path: every emit is `pcall`'d with a
 short cosocket timeout; DNS or collector failure logs and drops. **No telemetry
 path may ever fail, delay, or alter a data-plane request.**
 
+## Performance invariant: zero event-loop blocking
+
+HEPCDN's design target is **hundreds of concurrent file transfers at
+100/400 Gb/s**. Any operation that blocks a worker's event loop is
+disqualifying for this feature — not a tuning concern. Per-path audit
+(cosocket = event-loop-native, coroutine yields; "blocks" = the whole worker
+stalls):
+
+| Path | Blocks loop? | Notes |
+| --- | --- | --- |
+| `udp:setpeername(IP)` + `udp:send()` | No | UDP connect and `sendto(2)` never wait; a full kernel buffer surfaces as `ENOBUFS` error → drop + count. ~µs of syscalls. |
+| `udp:setpeername(hostname)` | **Blocks if `resolver` is not configured** | lua-nginx-module falls back to synchronous `getaddrinfo`. `resolver 127.0.0.1:5353` is present in `default.conf` (in-container dnsmasq) — but the emitter treats this as a hard invariant: see guard below, and request-phase code *never* resolves names anyway (below). |
+| Registry fetch via `resty.http` | No | Async cosockets + async TLS handshake; runs only from worker-timer context, never on a request path. |
+| `cjson.encode`, syslog prefix build | No | µs-scale pure CPU per datagram. |
+| Shared-dict `incr`/`decr` refcount | No | C-level atomics. |
+| Shared-dict `get_keys()` for the ongoing scan | **Avoid** | Documented to lock the entire shm region while copying all keys. Worker-local live-flow key set + per-key `get` instead; the shm dict stays a cross-state bus, not a scan target. |
+| `log_by_lua` emission | No | Cosockets are supported in `log_by_lua*` (lua-nginx-module ≥0.9.x; this build is 0.10.32rc7). |
+| `getfd()` + FFI `getsockname()` (TPC tuple) | No | Both are non-blocking syscalls (kernel socket-state lookup). Must run before the cosocket is returned to the pool. |
+
+Event-rate math makes volume a non-issue even at target concurrency: fireflies
+are **per-flow** events, and production transfers are long-lived — hundreds of
+concurrent flows is a few datagrams per second, so syscall cost per event is
+irrelevant. The only credible hazard is blocking, which the paths above close:
+
+- **IP-cached emission:** collector hostnames are resolved only from worker
+  timers (resolver-backed, yields), cached per worker with a TTL. Header-filter
+  and log-phase emits use IP literals exclusively — zero name resolution in
+  request context even with `resolver` configured.
+- **Self-disabling guard:** at `init_worker`, if `scitags.enabled` is true but
+  no `resolver` directive is in effect, the feature disables itself with one
+  error-log line (a site-generated `site.conf` that drops the resolver can
+  never turn fireflies into a getaddrinfo stall).
+- **No subprocesses, no file I/O** anywhere in the emit path (contrast: the
+  known-bad `io.popen` and `sink_to_file` patterns are explicitly not
+  permitted here).
+
 ## Testing
 
 UDP collector fixture in `tests/` (Python `socketserver` on a free
@@ -172,6 +208,8 @@ UDP collector fixture in `tests/` (Python `socketserver` on a free
 6. Payload validated against the v1.0.0 schema (keys + formats).
 7. A/B: tests fail pre-implementation (`git stash` workflow); log assertions
    merge stderr (`stderr=subprocess.STDOUT`) per harness convention.
+8. Resolver guard: `scitags.enabled` with the `resolver` directive removed →
+   error log + feature disabled + transfers unaffected.
 
 ## Rollout
 
@@ -191,6 +229,12 @@ Stardust SciTags dashboard (the end-to-end proof, as in DC24) → sites opt in.
 - **2026-12-01 — ACCEPTED (D3): fail-closed for telemetry, fail-open for data.**
   Unknown scitag → no firefly for that flow; transfer unaffected. No invented
   or hardcoded IDs.
+- **2026-12-01 — ACCEPTED (D4): zero event-loop blocking is an invariant.**
+  Site mandate: HEPCDN moves hundreds of files concurrently at 100/400 Gb/s.
+  Consequences: name resolution only in timer context against per-worker IP
+  caches (request phases emit to IP literals); `get_keys()` banned
+  (whole-shm lock); feature self-disables when no `resolver` directive is in
+  effect. See "Performance invariant" section.
 
 ## Open questions
 
