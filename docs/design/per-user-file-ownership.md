@@ -116,76 +116,140 @@ to the image.
 
 ## Implementation
 
-### 1. Identity mapping — `nginx/lua/usermap.lua` (new)
+### 1. Identity mapping — `nginx/lua/usermap.lua` (new) + operator mapfile
 
 Called from `webdav_access.lua` immediately after `bearer_jwt_verify`
 succeeds. Opt-in: when `user_mapping` is absent or empty, `resolve()`
-returns nil and all file I/O keeps running as root, exactly like before.
+returns nil and all file I/O keeps running as the worker's own identity,
+exactly like before.
 
-The unix account is chosen by exactly one of two mechanisms:
+**A token never selects a POSIX identity.** The identities HEPCDN may
+ever assume are exactly:
 
-- **`map` (recommended): an explicit `sub` → account table.** The key is
-  the verified `sub` claim — immutable and assigned by the IdP, so the
-  user cannot change it — and the value is the unix account to use. Only
-  listed identities are mapped; everything else follows `on_missing`.
-  This also prevents the coincidence problem of claim-based lookup: an
-  IAM username that merely happens to match a local account name is never
-  mapped unless it is explicitly listed.
-- **claim-based (no `map`):** the configured `claim` JWT claim is looked
-  up with `getpwnam(3)`. The default claim is `preferred_username` — the
-  WLCG profile's login name, which IAM instances treat as the account's
-  username rather than a freely editable display name. The `name` claim
-  must not be used: in OIDC it is the user's *display name*, which users
-  can edit, so mapping it through `getpwnam` lets any user point it at a
-  local account they can guess (e.g. setting the display name to
-  "cmsprod").
+- the rows of an operator-maintained **mapfile**, keyed by the verified
+  `sub` claim (immutable, IdP-assigned), and
+- the one **default identity** declared in config.json.
 
-Config (`config.json`):
+Anything that does not match a mapfile row (any other token the
+configured issuer signed) acts as the default user. This supersedes the
+original #113 design (in-config `sub → account` table, claim-based
+`getpwnam` lookup, `on_missing`, `deny_uids`, `uid_range`, `fallback`);
+those knobs existed to mitigate token-influenced identity selection —
+removing the influence removes the need for them (see Decision log).
+
+Config (`config.json`) — identity *policy*, changes rarely:
 
 ```json
 "user_mapping": {
-  "map": {
-    "https://iam.example.org/uid-12345": "alice",
-    "https://iam.example.org/uid-67890": "bob"
-  },
-  "claim": "preferred_username",
-  "on_missing": "deny",
-  "deny_uids": [0],
-  "uid_range": [1000, 65534],
-  "fallback": { "uid": 65534, "gid": 65534 }
+  "file": "/etc/nginx/lua/usermap.json",
+  "default_uid": 2121,
+  "default_gid": 2121,
+  "reload_interval": 30
 }
 ```
 
-- `map`: see above; when present (non-empty) the `claim` setting is
-  ignored and the `sub` claim is the only mapping input.
-- `claim` (default `preferred_username`): only consulted without a `map`.
-- `on_missing` (`deny` default | `root`): tokens that do not resolve to
-  an account are rejected, or (opt-in legacy behavior) served as the
-  worker's own identity. The default is `deny` because the alternative is
-  dangerous with this feature enabled: a client-credentials token has no
-  user claims at all, so with `root` any registered IAM client with
-  storage scopes would bypass the mapping and write as root.
-- Guards: mapped uid in `deny_uids` (root by default) or outside
-  `uid_range` → 403. No local account → 403, or the configured `fallback`
-  account (e.g. `nobody`) — fallback uids pass through the same guards,
-  so a configured `uid_range` must include the fallback uid.
-- Lookup via `posix.getpwnam`; results and denials cached in
-  `lua_shared_dict usermap_cache 10m` keyed by `<claim>=<value>`
-  (or `sub=<value>` in map mode), 10 min TTL. `getpwnam` goes through NSS
-  and may hit LDAP/NIS — cached, so a slow directory only costs the first
-  request per account.
-- Result: `ngx.ctx.fs_owner = {uid, gid}` (nil = root).
+The mapfile is a **separate file** (not config.json): different change
+cadence (operational data, not server config), and sites can run it
+through their existing mapfile-distribution pipelines — it plays
+grid-mapfile's role, with `sub` as the subject instead of DN. JSON with
+whole-line `#` comment tolerance:
+
+```json
+{
+  "entries": [
+    { "sub": "https://iam.example.org/uid-12345", "user": "alice" },
+    { "sub": "https://iam.example.org/uid-67890", "uid": 3001, "gid": 3001 }
+  ]
+}
+```
+
+- `user`/`group` names are resolved with NSS **at reload time only**;
+  numeric `uid`/`gid` rows skip NSS entirely. The effective table is
+  always numeric, so NSS never sits in the request path (sites with
+  directory-service-backed NSS should use numbers).
+- A row whose account does not resolve is skipped with a warning (its
+  sub falls to the default user) — an LDAP blip must not brick the
+  server. `uid 0` rows are always skipped (the 110ecaa rule: root is
+  never an implicit identity, and here not an explicit one either).
+- `default_uid`/`default_gid` are required and must not be 0: a site
+  that wants "everyone is root" leaves the feature off entirely.
+
+**Fail modes at the single door** (the token has already verified against
+the configured issuer; bad signature / wrong issuer is 401/403 here and
+never reaches the map):
+
+| Token / state | Reads | Writes (PUT · DELETE · MOVE · COPY-TPC · MKCOL) |
+|---|---|---|
+| `sub` matches a resolved mapfile row | as the mapped user | as the mapped user |
+| `sub` unmatched (or row was dropped at load) | as the default user | **403** |
+| mapfile broken at runtime | last known good table keeps serving | same frozen table |
+
+The default user is **read-only by construction**: every request that
+resolves to it is denied on any write method. A shared-identity write
+would defeat per-user attribution — the point of the whole feature — so
+writes require a named row. (A future "public uploads" wedge would need
+an explicit opt-in flag and its own design, not a silent reuse of the
+default identity.)
+
+**Event-loop discipline (role.md D5):** the request path is a pure hash
+lookup against a frozen, numeric, per-worker table — zero syscalls per
+request (no `stat`, no `getpwnam`, no shared dict). All file and NSS work
+happens on a per-worker `ngx.timer.every` reload (`reload_interval`,
+default 30 s): mapfile changes are rare *by policy*, so a timer is the
+right sync point and fsnotify is the wrong complexity/cadence trade. A
+reload is one `io.open` + read of a local, page-cached file per worker
+per interval; folding even that into a helper thread is deferred to the
+D5 thread-pool work. A failed reload keeps the **last known good** table
+serving (a typo'd edit must not black out a facility) and records the
+error on `/webdav_health` together with the age of the loaded table
+(`mapping: ok 3 entries, default_uid 2121, age 12s` /
+`mapping: last_ok …, error …` — the O4 convention: ages, not booleans).
+
+**Startup fail-closed:** with the feature enabled, the mapfile must
+exist, parse, and declare a non-root default identity, or `init_worker`
+errors. The worker dies at init; if the nginx master outlives the crash
+loop, every identity-dependent request still fails closed (500 "user map
+is not loaded", health: `mapping: NOT LOADED`) — the one outcome the
+design forbids is serving with a partial identity set. (The config block
+being *absent* is not a failure: that is the feature being off, legacy
+behavior byte-for-byte.)
+
+**Requires `lua_code_cache on`** (the production default): the frozen
+table lives in the worker's Lua VM. The entrypoint's `DEBUG=true` dev
+mode turns the cache off and rebuilds VMs per request, so the feature
+fails loudly (500 + health NOT LOADED) under it rather than silently.
+
+**The C chokepoint:** at init and on every successful reload, the
+resolved numeric set (all mapfile rows + the default) is registered with
+`as_user.so` via `as_user_set_allowed`. Every switched syscall checks
+the set before `seteuid`, and uid 0 is refused at registration and at
+switch time. The gate is closed until registered — switched operations
+require an explicit identity set, and the legacy (unmapped) path never
+reaches them at all. The mapfile is the policy; the syscall gate is the
+proof: even a future Lua bug cannot assume an identity the operator did
+not name.
+
+Result: `ngx.ctx.fs_owner = {uid, gid}` (nil = feature off) and
+`ngx.ctx.fs_owner_writable` (true only for `map` provenance — or legacy
+nil), consumed by the write paths and by checksum-xattr backfill on
+reads (a read-only identity computes the digest but does not persist
+it).
 
 ### 2. Privileged syscalls — `nginx/as_user.c` (new) + `nginx/lua/asuser.lua` (new)
 
-`as_user.c` exports five functions, each a single straight-line sequence as
-described above; all paths are validated to stay under the configured
+`as_user.c` exports the switched syscalls below plus `as_user_set_allowed`,
+each a single straight-line sequence as described above; all paths are
+validated to stay under the configured
 storage root (a `..` path segment is rejected — defense in depth on the
-existing traversal fix). The C file is compiled into `as_user.so` during the
-image build (`gcc -O2 -Wall -Wextra -shared -fPIC`) and loaded by
+existing traversal fix). `as_user_set_allowed(pairs, n)` registers the
+operator's identity set (flat uid,gid pairs); every switched call is
+gated against it before `seteuid`, uid 0 is refused at registration and
+at switch time, and the gate is closed until registration — policy in
+Lua, proof at the syscall.
+The C file is compiled into `as_user.so` during the image build (`gcc -O2 -Wall -Wextra -shared -fPIC`) and loaded by
 `asuser.lua` via `ffi.load` (same FFI pattern as `cksumutil.lua`).
 `nginx/test_as_user.c` unit-tests the module directly (effective-uid/gid
-switch, path containment, errno convention, fail-closed guard without
+switch, allow-set gate, path containment, errno convention, fail-closed guard without
 CAP_SETUID) and is compiled and run in the image build stage, so a
 regression fails the build; the binary is also shipped to
 `/usr/local/bin/test_as_user` and re-run by the pytest suite.
@@ -297,23 +361,18 @@ Linux capabilities that allow changing user/groups (`CAP_SETUID`,
   with EPERM — verified).
 - **Behavior change to note**: with the feature disabled (no
   `user_mapping`), files are created as the *worker's own identity* — the
-  worker uid under a non-root deployment, not root. Likewise
-  `on_missing: "root"` means "serve as the worker's own identity" (root in
-  the current deployment).
+  worker uid under a non-root deployment, not root.
 
 ## Threat model / edge cases
 
-- Mapping input is only ever a *verified* JWT. In the recommended `map`
-  mode the input is the `sub` claim (immutable, IdP-assigned) and only
-  explicitly listed subs are mapped — a user cannot steer the mapping by
-  editing any claim, and an IAM username that coincides with a local
-  account name is not mapped by accident. In claim mode the default claim
-  is `preferred_username` (the login name, not the editable display name
-  `name`). Tokens that do not resolve to an account are rejected by
-  default (`on_missing: "deny"`), so a claim-less client-credentials
-  token cannot bypass the mapping and write as root. uid 0 is denied by
-  default; the uid range check blocks mapping into unexpected accounts;
-  the fallback uid is subject to the same checks.
+- Mapping input is only ever a *verified* JWT, and only its `sub` claim:
+  the token selects a **row of the operator's table** or falls to the
+  default user — it can never name an identity. The removed claim-mode
+  attack class (a user editing `preferred_username`/`name` to collide
+  with a service account, an NSS rebinding a name server-side) is gone
+  with it: the mapfile rows ∪ the default are exactly the identities the
+  C gate will accept, and uid 0 is on no list. A token with no usable
+  `sub` gets the default user — read-only.
 - C module: the worker must have a clean identity (uid == euid, gid ==
   egid) and `CAP_SETUID`+`CAP_SETGID` in the effective set (root passes
   trivially); otherwise every call fails with EPERM (fails closed —
@@ -321,8 +380,11 @@ Linux capabilities that allow changing user/groups (`CAP_SETUID`,
   call); path containment check inside the C code (not just Lua);
   effective-only credentials, always restored to the captured worker
   identity.
-- `getpwnam` blocking via NSS: cached (10 min TTL); cold-cache cost is one
-  NSS lookup per account — bounded and acceptable.
+- The mapfile itself is now security-relevant operational data: write
+  permission to it is equivalent to granting identity assignments, so it
+  lives under the site's config management (root-owned 0644 like
+  grid-mapfile traditionally is). The default user should own no data
+  and hold no group memberships worth having.
 - Parent directories must be writable by the mapped user — sites pre-create
   the store tree (group-owned, setgid); user-mode `mkdirp` turns EACCES
   into a 403 instead of silently creating a root-owned directory.
@@ -341,49 +403,90 @@ Linux capabilities that allow changing user/groups (`CAP_SETUID`,
 
 ## Testing (pytest harness)
 
-Four dedicated containers with `user_mapping` enabled (accounts created
-in each; mock IdP extended to issue tokens with `name` and
-`preferred_username` claims):
+One dedicated container with `user_mapping` enabled (accounts created in
+it; the mapfile bind-mounted writable in-container so tests can
+hot-edit it; mock IdP tokens keyed on `sub`):
 
-- `claim: name` (strict):
-  - PUT as `testuser` → 201; `stat -c %u %g` in the container shows
-    10001:10001; adler32 `Digest` header still returned.
-  - PUT into a nested path → all created parent dirs owned 10001.
-  - PUT with an unmapped `name` (no fallback) → 403, nothing created.
-  - PUT into a `0700` dir owned by `testuser2` → 403, nothing created.
-  - DELETE of a file in a foreign `0700` dir → 403, file remains; DELETE
-    by the directory owner → 204.
-  - `name: root` → 403 (default `deny_uids`).
-  - Denied lookups are cached (creating the account afterwards does not
-    take effect within the TTL).
-  - A mapped user cannot make a failed overwriting PUT delete a
-    root-owned file it may write but not unlink: the partial file
-    remains (cleanup runs as the mapped user, not root).
-  - TPC COPY creates destination dir + file owned by the mapped user;
-    adler32 xattr is present and matches the reported digest.
-  - `test_as_user` re-run in the runtime (root + nonroot modes).
-- `map` mode: a listed `sub` is mapped to the explicitly chosen account
-  (PUT → 201, owned by it); an unlisted `sub` → 403; a `sub` that equals
-  a local account name but is not listed → 403 (no coincidence mapping).
-- Defaults (no `claim`/`on_missing` keys): the `preferred_username` claim
-  selects the account (a misleading `name` claim is ignored); a token
-  with no usable claim → 403 (default `on_missing: deny`).
-- Fallback server: unmapped `name` → file owned by 65534 (nobody); mapped
-  accounts still take precedence.
-- Phase-1 read behavior locked in (any read-scoped token reads any file).
-- Feature disabled (shared session server) → files still root-owned even
-  when the token carries a `name` claim.
+- Mapped rows: PUT → 201, `stat -c %u %g` shows the row's uid:gid (a
+  numeric row with gid ≠ uid proves the egid switch and NSS-free
+  numbers); nested PUTs create parent dirs owned by the user; TPC COPY
+  lands dir + file owned by the user; adler32 xattr present and equal to
+  the reported digest; DELETE of a foreign file → 403, own file → 204;
+  PUT into a foreign 0700 dir → 403.
+- Claims cannot select identity: a token whose `name` and
+  `preferred_username` name a real account but whose `sub` is not a row
+  → 403 on write (claim-mode regression test).
+- Fail-open reads: unmapped sub GETs a mapped user's file → 200.
+- Fail-closed writes: unmapped sub PUT/COPY → 403, nothing created.
+- Dropped rows: a uid-0 row and an unresolvable-account row are skipped
+  at load (health shows 3 entries for a 5-row mapfile); their subs read
+  as the default user and cannot write.
+- Read-only default identity: GET of a pre-existing file with
+  `Want-Digest` returns a computed digest but persists no checksum xattr.
+- Health reports the map state (`mapping: ok N entries, default_uid U,
+  age As`).
+- Hot reload: appending a row makes its sub writable within the reload
+  interval (2 s in tests), no restart.
+- Corrupt mapfile at runtime: health flips to `last_ok` with the table's
+  age; mapped writes and fail-open reads keep serving from the frozen
+  table; restoring the file recovers.
+- Startup fail-closed: an unparsable mapfile at boot → the server never
+  serves.
+- A mapped user cannot make a failed overwriting PUT delete a root-owned
+  file it may write but not unlink (cleanup runs as the mapped user).
+- Feature disabled (shared session server) → files still root-owned, no
+  health mapping line.
+- `test_as_user` re-run in the runtime (root + nonroot modes), covering
+  the allow-set gate: unregistered gate refuses everything, out-of-set
+  identities and uid 0 are refused, registration of uid 0 is refused,
+  pair-matching (uid + gid) is enforced.
+
+## Decision log
+
+- **2026-12-01 (user): a token is never trusted to select the POSIX
+  UID/GID to switch to.** HEPCDN keeps a mapping file from `sub` claims
+  to explicit posix user/group; anything unmatched is served by a default
+  user. **Supersedes** (recorded, not deleted): the original #113 claim
+  mode (`preferred_username` → `getpwnam`), the in-config `map` table,
+  and the guard knobs `on_missing`, `deny_uids`, `uid_range`, `fallback`
+  — the resolved mapfile rows ∪ default *are* the allow-set, mirrored
+  into the C gate, so no separate guard is needed. The earlier proposal
+  of a numeric uid allowlist config was rejected in favor of this: two
+  sources of truth become one.
+- **2026-12-01 (user): the map is a separate file so it can be updated
+  dynamically; the host fails closed for writes and fails open for reads
+  from the proper issuer.** Default user is read-only by construction
+  (writes require a named row — attribution). Accepted without an opt-in
+  override; a future public-upload feature gets its own design.
+- **2026-12-01 (user): (A) never block the event loop; (B) mapfile
+  changes are rare.** ⇒ request path is a pure hash lookup in a frozen
+  numeric per-worker table (zero syscalls); reload on a per-worker timer
+  (default 30 s), no fsnotify; NSS only at reload; startup strict
+  (fail-closed), runtime lenient (last-known-good, visible on health
+  with age per O4). Even the reload's page-cached file read moves to the
+  D5 helper-thread pool as a follow-up.
+- **2026-12-01: `as_user_set_allowed` chokepoint** — the resolved set is
+  registered with as_user.so at init and each reload; the gate is closed
+  until registered and refuses uid 0 at both registration and switch.
+  C harness cases that had been switching to root were inverted to assert
+  the refusal (the legacy path never enters as_user.c).
 
 ## Files touched
 
-- `nginx/as_user.c` (new)
-- `nginx/lua/asuser.lua` (new)
-- `nginx/lua/usermap.lua` (new)
+- `nginx/as_user.c` (new; allow-set gate + `as_user_set_allowed`)
+- `nginx/test_as_user.c` (gate unit tests)
+- `nginx/lua/asuser.lua` (new; `set_allowed` wrapper)
+- `nginx/lua/usermap.lua` (new; mapfile loader + frozen per-worker table)
 - `nginx/lua/config.lua` (`user_mapping` default)
-- `nginx/lua/webdav_access.lua` (mapping step after verification)
-- `nginx/lua/fileutil.lua` (owner-aware `sink_to_file`)
+- `nginx/lua/init_worker.lua` (strict init + per-worker reload timer)
+- `nginx/lua/webdav_access.lua` (single-door mapping + fail-closed writes)
+- `nginx/lua/fileutil.lua` (owner-aware `sink_to_file`; `can_write` on
+  `get_metadata`)
+- `nginx/lua/cksumutil.lua` (checksum-xattr backfill only for writable
+  identities)
+- `nginx/lua/webdav_read_header_filter.lua` (passes `fs_owner_writable`)
 - `nginx/lua/webdav_write_content.lua`, `nginx/lua/webdav_tpc_content.lua`
   (pass `ngx.ctx.fs_owner`; errno → 403/404 mapping)
-- `nginx/conf.d/default.conf` (`usermap_cache` shared dict)
+- `nginx/lua/test_health_content.lua` (map status line)
 - `nginx/nginx.dockerfile` (build/install `as_user.so`)
 - `tests/conftest.py`, `tests/test_user_ownership.py`

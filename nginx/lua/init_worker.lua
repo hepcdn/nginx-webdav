@@ -7,6 +7,22 @@ local gossip = require("gossip")
 -- if file does not exist, we take the default values
 config.load("/etc/nginx/lua/config.json")
 
+-- Per-user file ownership: every worker keeps its own frozen, numeric copy
+-- of the operator mapfile, so the request path is a hash lookup with zero
+-- syscalls (see usermap.lua for the security model and D5 rationale).
+-- Strict init: with the feature enabled, a broken mapfile aborts worker
+-- startup (fail-closed) instead of serving with a partial identity set.
+-- Later reloads run on this per-worker timer and keep last-known-good on
+-- failure.
+local usermap = require("usermap")
+usermap.init()
+if usermap.enabled() then
+    local ok_t, err_t = ngx.timer.every(usermap.reload_interval(), usermap.timer_reload)
+    if not ok_t then
+        ngx.log(ngx.ERR, "failed to schedule usermap reload timer: ", err_t)
+    end
+end
+
 -- Only one worker thread needs to manage the gossip timer
 if ngx.worker.id() ~= 0 then
     return

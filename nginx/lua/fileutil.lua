@@ -17,8 +17,11 @@ end
 ---@param file_path string
 ---@param want_adler32 boolean
 ---@param owner {uid:integer, gid:integer}?
+---@param can_write boolean? when false, a computed checksum is not
+--- persisted (checksum-xattr backfill is a write; read-only identities
+--- skip it instead of failing on DAC)
 ---@return {exists:boolean, is_directory:boolean, size:integer, adler32:string}
-function fileutil.get_metadata(file_path, want_adler32, owner)
+function fileutil.get_metadata(file_path, want_adler32, owner, can_write)
     local stat = sys_stat.stat(file_path)
 
     if not stat then
@@ -36,7 +39,7 @@ function fileutil.get_metadata(file_path, want_adler32, owner)
     local err = nil
     local adler32 = nil
     if want_adler32 then
-        err, adler32 = cksumutil.get_adler32(file_path, owner)
+        err, adler32 = cksumutil.get_adler32(file_path, owner, can_write)
         if not adler32 then
             ngx.log(ngx.ERR, "Failed to get adler32 for " .. file_path .. " err: " .. err)
         end

@@ -101,6 +101,52 @@ static int have_switch_caps(void) {
 }
 
 /*
+ * Allow-set gate: the identities this process may ever assume.
+ *
+ * The operator's mapfile (Lua layer) is the policy; this is the proof.
+ * as_user_set_allowed() is called once per (re)load, from the worker's
+ * event-loop context (the reload timer), so no OS thread ever mutates
+ * this state concurrently with a switched request. Until the first call
+ * the gate is closed: switched syscalls require an explicit identity set
+ * (the legacy, unmapped path never reaches these functions at all).
+ * uid 0 is refused at registration time, so nothing can switch to root
+ * even if a config bug produced a {0, gid} pair.
+ */
+#define MAX_ALLOWED_IDENTITIES 8192
+static int allowed_idents[MAX_ALLOWED_IDENTITIES * 2]; /* flat uid,gid pairs */
+static int allowed_count = 0;
+static int gate_open = 0;
+
+int as_user_set_allowed(const int *pairs, int n) {
+    if (n < 0 || n > MAX_ALLOWED_IDENTITIES) {
+        return -E2BIG;
+    }
+    for (int i = 0; i < n; i++) {
+        if (pairs[2 * i] == 0) {
+            return -EACCES; /* uid 0 is never an allowed identity */
+        }
+    }
+    for (int i = 0; i < 2 * n; i++) {
+        allowed_idents[i] = pairs[i];
+    }
+    allowed_count = n;
+    gate_open = 1;
+    return 0;
+}
+
+static int as_user_ident_allowed(int uid, int gid) {
+    if (uid == 0 || !gate_open) {
+        return 0;
+    }
+    for (int i = 0; i < allowed_count; i++) {
+        if (allowed_idents[2 * i] == uid && allowed_idents[2 * i + 1] == gid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
  * Switch effective credentials to (uid, gid).
  *
  * Works for a root worker (all caps effective) and for a non-root worker
@@ -112,6 +158,9 @@ static int have_switch_caps(void) {
  * somehow lost mid-sequence.
  */
 static int as_user_switch(int uid, int gid) {
+    if (!as_user_ident_allowed(uid, gid)) {
+        return -EPERM; /* not in the operator's allow-set (or root) */
+    }
     if (getuid() != geteuid() || getgid() != getegid()) {
         return -EPERM; /* credentials already switched: cannot happen */
     }
@@ -248,6 +297,12 @@ int as_user_rename(int uid, int gid, const char *root,
 int as_user_mkdirp(int uid, int gid, const char *root, const char *path,
                    int mode) {
     if (!as_user_valid_path(root, path)) {
+        return -EPERM;
+    }
+    /* The gate runs inside as_user_switch (invoked per mkdir below), but
+     * check once up front so a non-allowed identity cannot even create
+     * parent directories. */
+    if (!as_user_ident_allowed(uid, gid)) {
         return -EPERM;
     }
     /* The storage root itself is assumed to exist (it is the mount/tmpfs);

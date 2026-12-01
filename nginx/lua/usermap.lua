@@ -1,187 +1,267 @@
----Map a verified WLCG token to a local unix account.
+--- Map verified WLCG token `sub` claims to POSIX identities via an
+--- operator-maintained mapfile.
 ---
----Only called from the access phase after bearer_jwt_verify succeeded, so
----the claims can be trusted.
+--- Security model:
+--- * A token never selects which POSIX identity to become. The only
+---   identities HEPCDN may assume are the rows of the operator's mapfile
+---   plus one default identity declared in config.json; the `sub` claim
+---   (immutable, IdP-assigned) selects a row, and anything unmatched gets
+---   the default. The resolved numeric set is registered with as_user.so
+---   (asuser.set_allowed), which refuses seteuid to any uid outside it —
+---   and to uid 0 always — so the mapfile is enforced at the syscall gate,
+---   not just by Lua convention.
+--- * Fail-open reads / fail-closed writes: any token the configured issuer
+---   signed may read (as its mapped user, or the default user). Only a sub
+---   explicitly listed in the map may write; the default user never does,
+---   because writes by a shared identity defeat per-user attribution.
+--- * Absent/empty `user_mapping` in config.json: the feature is off and
+---   file I/O runs as the worker's own identity, exactly as before.
 ---
----The feature is opt-in: if `user_mapping` is absent or empty in
----config.json, this module returns nil (no mapping) and all file I/O keeps
----running as root, exactly like before.
+--- Configuration in config.json (identity policy, changes rarely):
+---     "user_mapping": {
+---         "file": "/etc/nginx/lua/usermap.json",
+---         "default_uid": 2121,   -- required; identity for unmatched subs
+---         "default_gid": 2121,   -- required (default_uid must not be 0)
+---         "reload_interval": 30  -- seconds, per worker (default 30)
+---     }
 ---
----The unix account is chosen by exactly one of two mechanisms:
+--- The mapfile is a separate file so it can follow the site's own mapfile
+--- update pipeline (cf. grid-mapfile, which this replaces the role of,
+--- with `sub` as the subject instead of DN). JSON, with whole-line `#`
+--- comment tolerance:
+---     {
+---       "entries": [
+---         { "sub": "https://iam.example/uid/12345", "user": "alice" },
+---         { "sub": "https://iam.example/uid/67890", "uid": 3001, "gid": 3001 }
+---       ]
+---     }
+--- `user`/`group` are resolved with NSS at reload time only; numeric
+--- `uid`/`gid` skip NSS entirely. A row that names an unresolvable account
+--- is skipped with a warning (its sub falls to the default user) — an LDAP
+--- blip must not brick the server. uid 0 rows are always skipped.
 ---
----* an explicit `map` table (recommended): `{[sub value] = account name}`.
----  Only identities whose verified `sub` is listed are mapped, and each is
----  mapped to the explicitly chosen account. This is the safe default
----  posture: `sub` is immutable and assigned by the IdP, and IAM usernames
----  that merely happen to match a local account name are never mapped by
----  coincidence.
----* otherwise the `claim` JWT claim (default: `preferred_username`, the
----  WLCG profile's login name, which IAM instances treat as the account's
----  username rather than a freely editable display name) is looked up with
----  getpwnam(3). The `name` claim must NOT be used: in OIDC it is the
----  user's display name, which users can edit, so a user could point it at
----  any local account they can guess (e.g. "cmsprod").
+--- Event-loop discipline (docs/design/role.md D5): the request path is a
+--- pure hash lookup in a frozen, numeric, per-worker table — zero syscalls
+--- per request. All file and NSS work happens on the reload timer (default
+--- every 30s; mapfile changes are rare by policy), reading a local,
+--- page-cached file. A failed reload keeps the last known good table
+--- serving (a typo'd edit must not black out a facility) and records the
+--- error where health reporting can show its age.
 ---
----Configuration (config.json):
----    "user_mapping": {
----        -- Recommended: explicit sub -> account table. Only listed subs
----        -- are mapped; every other token follows on_missing.
----        "map": {
----            "https://iam.example.org/uid-12345": "alice",
----            "https://iam.example.org/uid-67890": "bob"
----        },
----        "claim": "preferred_username",       -- only used when there is no
----                                              -- `map`: the JWT claim holding
----                                              -- the unix account name
----                                              -- (default)
----        "on_missing": "deny",                -- "deny" (default) or "root":
----                                              -- what to do when the token
----                                              -- does not map to an account
----                                              -- ("root" = serve as the
----                                              -- worker's own identity,
----                                              -- root in the current
----                                              -- deployment)
----        "deny_uids": [0],                    -- mapped uids that are
----                                              -- rejected (root by default)
----        "uid_range": [1000, 65534],          -- optional allowed uid range
----                                              -- (default: unrestricted);
----                                              -- must include any fallback
----        "fallback": {"uid": 65534, "gid": 65534}
----                                              -- optional account for tokens
----                                              -- that do not resolve to a
----                                              -- local account
----    }
----
----With the defaults, a mis- or un-configured token is rejected (403)
----instead of silently performing file I/O as root: `on_missing` is "deny"
----and only explicitly configured identities are ever mapped.
----
----Account lookups use getpwnam(3), which may contact NSS backends (LDAP)
----and block; results (and denials) are cached in the usermap_cache shared
----dict for 10 minutes.
+--- Requires lua_code_cache on (the production default): the frozen table
+--- lives in the worker's Lua VM. The entrypoint's DEBUG=true dev mode
+--- turns the cache off and rebuilds VMs per request, so this feature
+--- fails loudly (500, health: NOT LOADED) under it rather than silently.
 
-local ngx = require("ngx")
 local config = require("config")
+local cjson = require("cjson")
 local posix = require("posix")
+local asuser = require("asuser")
 
 local usermap = {}
 
-local CACHE_TTL = 600 -- seconds
+--- The effective table: frozen, numeric, per-worker. Rebuilt wholesale on
+--- reload and swapped with a single assignment, so a request never sees a
+--- half-loaded map or runs a getpwnam.
+---@type {map: table<string, {uid: integer, gid: integer}>, default: {uid: integer, gid: integer}, loaded_at: number, entries: integer, last_err: string?}?
+local state = nil
 
----@param deny_uids integer[]?
----@param uid integer
 ---@return boolean
-local function denied_uid(deny_uids, uid)
-    if not deny_uids then
-        return false
-    end
-    for _, v in pairs(deny_uids) do
-        if v == uid then
-            return true
-        end
-    end
-    return false
+local function enabled()
+    local m = config.data.user_mapping
+    return m ~= nil and next(m) ~= nil
 end
 
----@param range integer[]?  -- [min, max]
----@param uid integer
----@return boolean
-local function uid_in_range(range, uid)
-    if not range then
+function usermap.enabled()
+    return enabled()
+end
+
+function usermap.reload_interval()
+    local m = config.data.user_mapping or {}
+    return tonumber(m.reload_interval) or 30
+end
+
+--- Whole-line `#` comment tolerance over strict JSON.
+---@param raw string
+---@return string
+local function strip_comments(raw)
+    local out = {}
+    for line in (raw .. "\n"):gmatch("([^\n]*)\n") do
+        if not line:match("^%s*#") then
+            out[#out + 1] = line
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+--- Load (or reload) the mapfile and re-register the identity allow-set with
+--- the C module. On failure the previous table stays in effect.
+---@param strict boolean true at init_worker: error() out instead of
+--- returning nil, so nginx refuses to start with a broken mapfile
+---@return boolean? ok
+---@return string? err_or_count
+function usermap.reload(strict)
+    local m = config.data.user_mapping
+    if not enabled() then
+        return true, 0
+    end
+
+    --- Keep last-known-good serving; record why this attempt failed.
+    local function fail(err)
+        if state then
+            state.last_err = err
+        else
+            state = { map = {}, default = nil, loaded_at = 0, entries = 0, last_err = err }
+        end
+        if strict then
+            error("user_mapping: " .. err, 2)
+        end
+        return nil, err
+    end
+
+    local d_uid = math.floor(tonumber(m.default_uid) or 0)
+    local d_gid = math.floor(tonumber(m.default_gid) or -1)
+    if d_gid < 0 then
+        return fail("default_uid and default_gid are required numbers")
+    end
+    if d_uid == 0 then
+        return fail("default_uid must not be 0 (omit user_mapping to keep legacy behavior)")
+    end
+
+    local f, oerr = io.open(m.file or "", "r")
+    if not f then
+        return fail("cannot open map file " .. tostring(m.file) .. ": " .. tostring(oerr))
+    end
+    local raw = f:read("a")
+    f:close()
+
+    local ok, doc = pcall(cjson.decode, strip_comments(raw or ""))
+    if not ok or type(doc) ~= "table" or type(doc.entries) ~= "table" then
+        return fail("map file is not JSON with an 'entries' array: " .. tostring(doc))
+    end
+
+    local map = {}
+    -- Flat uid,gid pairs for the C gate: the map rows plus the default are
+    -- exactly the identities the worker may ever seteuid to.
+    local allowed = { d_uid, d_gid }
+    local warnings = {}
+    local count = 0
+
+    for i, e in ipairs(doc.entries) do
+        local sub = e.sub ~= nil and tostring(e.sub) or nil
+        local uid = math.floor(tonumber(e.uid) or 0)
+        local gid = math.floor(tonumber(e.gid) or -1)
+        if (uid <= 0 or gid < 0) and type(e.user) == "string" then
+            -- NSS name sugar, resolved here and never on the request path.
+            -- Sites with slow/NSS-over-network should use numeric rows.
+            local pw = posix.getpwnam(e.user)
+            if pw then
+                uid = pw.pw_uid
+                gid = pw.pw_gid
+                if type(e.group) == "string" then
+                    local gr = posix.getgrnam(e.group)
+                    if gr then
+                        gid = gr.gr_gid
+                    end
+                end
+            end
+        end
+
+        if not sub or sub == "" then
+            warnings[#warnings + 1] = "entry " .. i .. ": no sub, skipped"
+        elseif uid <= 0 or gid < 0 then
+            warnings[#warnings + 1] = "entry " .. i .. " (sub=" .. sub
+                .. "): account not resolvable; its tokens will use the default user"
+        elseif uid == 0 then
+            warnings[#warnings + 1] = "entry " .. i .. " (sub=" .. sub
+                .. "): uid 0 is never a permitted target, skipped"
+        else
+            map[sub] = { uid = uid, gid = gid }
+            allowed[#allowed + 1] = uid
+            allowed[#allowed + 1] = gid
+            count = count + 1
+        end
+    end
+
+    -- The chokepoint: hand the resolved set to the syscall gate. Policy
+    -- lives in Lua; the proof lives in as_user_switch().
+    local g_ok, g_err = asuser.set_allowed(allowed)
+    if not g_ok then
+        return fail("as_user rejected the identity set: " .. tostring(g_err))
+    end
+
+    state = {
+        map = map,
+        default = { uid = d_uid, gid = d_gid },
+        loaded_at = ngx.now(),
+        entries = count,
+        last_err = nil,
+    }
+    for _, w in ipairs(warnings) do
+        ngx.log(ngx.WARN, "usermap: ", w)
+    end
+    return true, count
+end
+
+--- At worker init: load once, strictly. Called from init_worker before the
+--- event loop serves a single request; failure aborts worker startup
+--- (fail-closed: an enabled feature with a broken map must not serve).
+function usermap.init()
+    if not enabled() then
         return true
     end
-    return uid >= range[1] and uid <= range[2]
+    return usermap.reload(true)
 end
 
----Resolve the verified token claims to a local unix account.
----@param claims table Verified JWT claims (bearer_jwt_verify result)
----@return {uid: integer, gid: integer}? owner nil means "run as root"
+--- Reload timer callback (every worker; each keeps its own copy).
+function usermap.timer_reload(premature)
+    if premature then
+        return
+    end
+    local ok, err = usermap.reload(false)
+    if not ok then
+        ngx.log(ngx.ERR, "usermap reload failed; keeping last known good table: ", err)
+    end
+end
+
+--- Map verified token claims to the identity for file I/O.
+--- Pure hash lookup: no syscalls, no yields, no errors after startup.
+---@param claims table verified JWT claims (bearer_jwt_verify result)
+---@return {uid: integer, gid: integer}? owner nil = legacy mode (feature off)
 ---@return string? err
----@return string? class "forbidden"
+---@return string? class "error" -> 500, else 403
+---@return string? source "map" (writable) | "default" (reads only) | "legacy"
 function usermap.resolve(claims)
-    local m = config.data.user_mapping
-    if not m or next(m) == nil then
-        return nil -- feature disabled: legacy root behavior
+    if not enabled() then
+        return nil, nil, nil, "legacy"
     end
-
-    local cache = ngx.shared.usermap_cache
-    local use_map = m.map ~= nil and next(m.map) ~= nil
-
-    -- Pick the account name: from the explicit sub -> account table when
-    -- one is configured (keyed on `sub`, which the user cannot change),
-    -- otherwise from the configured claim (default preferred_username).
-    local value
-    local key
-    if use_map then
-        -- The sub must be explicitly listed in the map; the map value is
-        -- the account name (a sub that is not listed falls through to
-        -- on_missing, which is "deny" by default).
-        local sub = claims.sub
-        value = sub and m.map[tostring(sub)]
-        key = "sub=" .. tostring(sub or "")
-    else
-        local claim = m.claim or "preferred_username"
-        value = claims[claim]
-        key = claim .. "=" .. tostring(value or "")
+    if not state or not state.default then
+        -- Unreachable after strict init; kept so a bug degrades loudly
+        -- (500) rather than silently as root.
+        return nil, "user map is not loaded", "error", nil
     end
+    local entry = claims.sub ~= nil and state.map[tostring(claims.sub)] or nil
+    if entry then
+        return entry, nil, nil, "map"
+    end
+    return state.default, nil, nil, "default"
+end
 
-    local on_missing = m.on_missing or "deny"
-    if not value or value == "" then
-        if on_missing == "deny" then
-            if use_map then
-                return nil, "token sub is not listed in the user map", "forbidden"
-            end
-            local claim = m.claim or "preferred_username"
-            return nil, "token has no '" .. claim .. "' claim", "forbidden"
-        end
-        -- Opt-in legacy behavior: serve as the worker's own identity
-        -- (root in the current deployment).
+--- Health-reporting status (O4 convention: report ages, not booleans).
+function usermap.status()
+    if not enabled() then
         return nil
     end
-    value = tostring(value)
-
-    local hit = cache and cache:get(key)
-    if hit then
-        if hit == "deny" then
-            return nil, "no unix account for '" .. value .. "'", "forbidden"
-        end
-        local uid, gid = hit:match("^(%d+):(%d+)$")
-        if not uid then
-            -- malformed cache entry; fall through and recompute
-        else
-            return { uid = tonumber(uid), gid = tonumber(gid) }
-        end
+    if not state or not state.default then
+        return { loaded = false, last_err = (state and state.last_err) or "never loaded" }
     end
-
-    local owner
-    local pw = posix.getpwnam(value)
-    if pw then
-        owner = { uid = pw.pw_uid, gid = pw.pw_gid }
-    elseif m.fallback then
-        owner = { uid = m.fallback.uid, gid = m.fallback.gid }
-    else
-        if cache then
-            cache:set(key, "deny", CACHE_TTL)
-        end
-        return nil, "no unix account for '" .. value .. "'", "forbidden"
-    end
-
-    -- Hard guards: never allow root (default) or uids outside the range,
-    -- whether they came from getpwnam or from the fallback. deny_uids
-    -- defaults to {0}: a config that omits it must still never map to
-    -- root.
-    if denied_uid(m.deny_uids or { 0 }, owner.uid)
-        or not uid_in_range(m.uid_range, owner.uid) then
-        if cache then
-            cache:set(key, "deny", CACHE_TTL)
-        end
-        return nil, "mapped uid " .. owner.uid .. " is not permitted", "forbidden"
-    end
-
-    if cache then
-        cache:set(key, owner.uid .. ":" .. owner.gid, CACHE_TTL)
-    end
-    return owner
+    return {
+        loaded = true,
+        entries = state.entries,
+        default_uid = state.default.uid,
+        age = math.floor(ngx.now() - state.loaded_at),
+        last_err = state.last_err,
+    }
 end
 
 return usermap

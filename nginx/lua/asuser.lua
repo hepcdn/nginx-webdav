@@ -50,6 +50,7 @@ int as_user_write(int fd, const char *buf, int n);
 int as_user_close_fd(int fd);
 int as_user_setxattr(int uid, int gid, const char *root, const char *path,
     const char *name, const char *value, size_t size, int flags);
+int as_user_set_allowed(const int *pairs, int n);
 ]]
 
 local lib
@@ -191,6 +192,26 @@ function asuser.setxattr(owner, path, key, value)
         return "failed to set xattr " .. key .. " on " .. path .. ": errno " .. errno, classify(errno)
     end
     return nil
+end
+
+--- Register the complete set of identities this worker may assume: a flat
+--- array of uid,gid pairs (the resolved map rows plus the default user, as
+--- loaded by usermap.lua). The C module refuses seteuid to any uid outside
+--- this set — and to uid 0 always — making the operator's mapfile a
+--- syscall-gate-enforced allowlist, not just a Lua convention. Called at
+--- init_worker and on every reload, always from the event-loop context, so
+--- the C side needs no locking.
+---@param flat integer[] flat uid,gid pairs
+---@return boolean?, string? err
+function asuser.set_allowed(flat)
+    local lib = loadlib()
+    local n = math.floor(#flat / 2)
+    local cbuf = ffi.new("int[?]", #flat, flat)
+    local r = lib.as_user_set_allowed(cbuf, n)
+    if r ~= 0 then
+        return nil, "as_user_set_allowed errno " .. (-r)
+    end
+    return true
 end
 
 return asuser

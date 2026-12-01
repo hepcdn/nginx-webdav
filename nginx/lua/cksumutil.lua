@@ -15,11 +15,15 @@ local adler_xattr_locations = {
 ---@type function
 ---@param path string
 ---@param owner {uid:integer, gid:integer}?
+---@param can_write boolean? when false/nil-with-owner, do not persist a
+--- computed checksum (the xattr write would be a filesystem write under
+--- the mapped identity; read-only identities skip the backfill)
 ---@return string? err, string? val
 ---Gets the adler32 of a file, calculating it if it doesn't exist. If owner
 ---is given, a missing checksum is persisted with the mapped user's
----credentials (see cksumutil.set_adler32).
-function cksumutil.get_adler32(path, owner)
+---credentials (see cksumutil.set_adler32), but only when can_write is
+---true: reads by the default (fail-open) user must not attempt writes.
+function cksumutil.get_adler32(path, owner, can_write)
   local err, val = cksumutil.check_adler32(path)
   if err or val == nil then
     -- We checked and didn't see an adler32, so make one
@@ -27,9 +31,11 @@ function cksumutil.get_adler32(path, owner)
     if not get_val then
       return get_err, nil
     end
-    local set_err = cksumutil.set_adler32(path, get_val, owner)
-    if set_err then
-      ngx.log(ngx.ERR, "Failed to set adler32 for " .. path .. " err: " .. set_err)
+    if owner == nil or can_write ~= false then
+      local set_err = cksumutil.set_adler32(path, get_val, owner)
+      if set_err then
+        ngx.log(ngx.ERR, "Failed to set adler32 for " .. path .. " err: " .. set_err)
+      end
     end
     val = get_val
   end

@@ -422,17 +422,66 @@ def _host_alias_args() -> list[str]:
     return []
 
 
+# --- Per-user file ownership (operator mapfile) --------------------------------
+#
+# See docs/design/per-user-file-ownership.md. The operator's mapfile maps
+# verified token `sub` claims to POSIX identities; config.json only names the
+# mapfile path and the default (read-only) identity.
+
+#: Base contents of the operator mapfile for the usermapped_server fixture.
+#: Includes a uid-0 row and an unresolvable-account row on purpose: both are
+#: dropped at load time, leaving those subs on the read-only default user.
+USERMAP_BASE = """\
+# operator mapfile (whole-line # comments are tolerated)
+{
+  "entries": [
+    { "sub": "sub-alice", "user": "testuser" },
+    { "sub": "sub-bob", "user": "testuser2" },
+    { "sub": "sub-mixed", "uid": 10003, "gid": 20003 },
+    { "sub": "sub-root", "uid": 0, "gid": 0 },
+    { "sub": "sub-ghost", "user": "nosuchaccount" }
+  ]
+}
+"""
+
+
+def _podman_write_text(container_id: str, path: str, content: str) -> None:
+    """Write a file inside the container in place (cat > path keeps the same
+    inode, so a rewrite of a single-file bind mount is seen by the running
+    server's reload timer)."""
+    subprocess.run(
+        ["podman", "exec", "-i", container_id, "bash", "-c", f"cat > {path}"],
+        input=content.encode(),
+        check=True,
+    )
+
+
 def _start_usermapped_server(
     oidc_mock_idp: MockIdP,
     container_name: str,
     user_mapping: dict,
+    mapfile_text: str,
     cfg_name: str,
+    mapfile_name: str,
     accounts: list[tuple[str, int, int]],
     start_port: int,
+    ready_marker: str | None = None,
 ):
-    """Start a server with user_mapping enabled and local unix accounts.
+    """Start a server with mapfile-backed identity and local unix accounts.
 
-    accounts is a list of (name, uid, gid) tuples created in the container.
+    mapfile_text is the literal mapfile contents (a string, so a test can
+    feed broken bytes and assert startup fails closed). accounts is a list
+    of (name, uid, gid) tuples created in the container. The mapfile is
+    bind-mounted at /etc/nginx/usermap.json, writable in-container so tests
+    can hot-edit it.
+
+    ready_marker additionally holds the fixture until the health endpoint
+    reports that substring (e.g. "mapping: ok 3 entries"): the accounts are
+    created after nginx starts, so the initial strict load drops name rows
+    and the first timer reload must land before tests begin. (Note this
+    container deliberately does NOT set DEBUG=true: that enables
+    lua_code_cache off, and the frozen per-worker map requires cached
+    Lua state — production behavior.)
     """
     config = {
         "openidc_iss": oidc_mock_idp.iss,
@@ -442,11 +491,12 @@ def _start_usermapped_server(
         "public_client_id": "test_public_client_id",
         "receive_buffer_size": 4096,
         "health_check_id": random.randint(0, 1024 * 1024 * 1024),
-        "performance_marker_timeout": 2,
-        "user_mapping": user_mapping,
+        "user_mapping": {**user_mapping, "file": "/etc/nginx/usermap.json"},
     }
     with open(f"nginx/lua/{cfg_name}", "w") as f:
         json.dump(config, f)
+    with open(f"nginx/lua/{mapfile_name}", "w") as f:
+        f.write(mapfile_text)
 
     port = _find_free_port(start_port)
     podman_cmd = [
@@ -457,10 +507,13 @@ def _start_usermapped_server(
         f"{port}:8080",
         "-v",
         f"./nginx/lua/{cfg_name}:/etc/nginx/lua/config.json:ro",
+        "-v",
+        f"./nginx/lua/{mapfile_name}:/etc/nginx/usermap.json",
         "--tmpfs",
         "/var/www/webdav:rw,size=100M,mode=1777",
-        "-e",
-        "DEBUG=true",
+        # No DEBUG=true here on purpose: it sets lua_code_cache off, and
+        # the mapfile's frozen per-worker table needs cached Lua state
+        # (see docs/design/per-user-file-ownership.md).
         # Set the name of the container so it will fail early if the old
         # container wasn't cleaned up
         "--name",
@@ -506,7 +559,9 @@ def _start_usermapped_server(
                 time.sleep(0.2)
                 r = httpx.get(f"http://localhost:{port}/webdav_health")
                 # Make sure the server that responds is the one we started
-                if str(config["health_check_id"]) in r.text:
+                if str(config["health_check_id"]) in r.text and (
+                    ready_marker is None or ready_marker in r.text
+                ):
                     started = True
                     break
             except httpx.HTTPError as e:
@@ -528,117 +583,34 @@ def _start_usermapped_server(
         # Stop podman container and clean up
         _remove_container(container_id)
         os.remove(f"nginx/lua/{cfg_name}")
+        os.remove(f"nginx/lua/{mapfile_name}")
 
 
 @pytest.fixture(scope="session")
 def usermapped_server(build_container: None, oidc_mock_idp: MockIdP):
-    """A server with user_mapping enabled (claim `name`, no fallback).
+    """Server with mapfile-backed identity (docs/design/per-user-file-ownership.md).
 
-    Tokens whose `name` claim matches a local unix account perform file I/O
-    as that account; other tokens are rejected with 403.
+    sub-alice / sub-bob map to local accounts and may write. sub-mixed is a
+    numeric row whose gid differs from its uid: proves the mapped group is
+    honored and that numeric rows never consult NSS. sub-root (uid 0) and
+    sub-ghost (unresolvable account) must be dropped at load, landing on the
+    read-only default user (nobody). reload_interval is 2s so the
+    hot-reload tests stay quick.
     """
     yield from _start_usermapped_server(
         oidc_mock_idp,
-        container_name="nginx-usermap-strict",
-        user_mapping={"claim": "name"},
-        cfg_name="config-usermap-strict.json",
+        container_name="nginx-usermap",
+        user_mapping={"default_uid": 65534, "default_gid": 65534, "reload_interval": 2},
+        mapfile_text=USERMAP_BASE,
+        cfg_name="config-usermap.json",
+        mapfile_name="usermap-test.json",
         accounts=[
             ("testuser", 10001, 10001),
             ("testuser2", 10002, 10002),
-            # uid and primary gid deliberately differ: proves the mapped
-            # group (egid) is set independently of the mapped user
             ("testuser3", 10003, 20003),
         ],
         start_port=8480,
-    )
-
-
-@pytest.fixture(scope="session")
-def usermapped_fallback_server(build_container: None, oidc_mock_idp: MockIdP):
-    """A server with user_mapping enabled and a fallback account (nobody).
-
-    Tokens whose `name` claim does not match a local account perform file
-    I/O as the fallback account instead of being rejected.
-    """
-    yield from _start_usermapped_server(
-        oidc_mock_idp,
-        container_name="nginx-usermap-fallback",
-        user_mapping={
-            "claim": "name",
-            "fallback": {"uid": 65534, "gid": 65534},
-        },
-        cfg_name="config-usermap-fallback.json",
-        accounts=[("testuser", 10001, 10001)],
-        start_port=8490,
-    )
-
-
-@pytest.fixture(scope="session")
-def usermapped_guards_server(build_container: None, oidc_mock_idp: MockIdP):
-    """A server with user_mapping plus the on_missing and uid_range guards.
-
-    Tokens without the claim are rejected (on_missing=deny) and mapped uids
-    outside [10000, 10010] are rejected.
-    """
-    yield from _start_usermapped_server(
-        oidc_mock_idp,
-        container_name="nginx-usermap-guards",
-        user_mapping={
-            "claim": "name",
-            "on_missing": "deny",
-            "uid_range": [10000, 10010],
-        },
-        cfg_name="config-usermap-guards.json",
-        accounts=[
-            ("testuser", 10001, 10001),
-            ("testuser4", 10100, 10100),
-        ],
-        start_port=8500,
-    )
-
-
-@pytest.fixture(scope="session")
-def usermapped_table_server(build_container: None, oidc_mock_idp: MockIdP):
-    """A server with an explicit sub -> account `map` (no claim lookup).
-
-    Only tokens whose `sub` is listed in the map are mapped; every other
-    token is rejected (default on_missing=deny), including subs that
-    happen to equal a local account name.
-    """
-    yield from _start_usermapped_server(
-        oidc_mock_idp,
-        container_name="nginx-usermap-table",
-        user_mapping={
-            "map": {
-                "sub-alice": "testuser",
-                "sub-bob": "testuser2",
-            },
-        },
-        cfg_name="config-usermap-table.json",
-        accounts=[
-            ("testuser", 10001, 10001),
-            ("testuser2", 10002, 10002),
-        ],
-        start_port=8510,
-    )
-
-
-@pytest.fixture(scope="session")
-def usermapped_defaults_server(build_container: None, oidc_mock_idp: MockIdP):
-    """A server with `user_mapping` present but only a `uid_range`.
-
-    No `map`, no `claim`, no `on_missing`: the defaults must apply
-    (claim `preferred_username`, on_missing `deny`).
-    """
-    yield from _start_usermapped_server(
-        oidc_mock_idp,
-        container_name="nginx-usermap-defaults",
-        user_mapping={"uid_range": [1000, 65534]},
-        cfg_name="config-usermap-defaults.json",
-        accounts=[
-            ("testuser", 10001, 10001),
-        ],
-        start_port=8520,
+        ready_marker="mapping: ok 3 entries",
     )
 
 

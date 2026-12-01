@@ -45,6 +45,7 @@ int as_user_write(int fd, const char *buf, int n);
 int as_user_close_fd(int fd);
 int as_user_setxattr(int uid, int gid, const char *root, const char *path,
                      const char *name, const char *value, size_t size, int flags);
+int as_user_set_allowed(const int *pairs, int n);
 
 #define TUID 10001
 #define TGID 20001
@@ -161,6 +162,29 @@ static int root_mode(const char *base, const char *root) {
             return 2;
         }
     }
+    /* Allow-set gate (as_user_set_allowed): the operator mapfile's
+     * resolved identity set is enforced at the syscall boundary. Before
+     * registration every switch must fail closed; after registration,
+     * identities outside the set — and uid 0 — still fail closed. */
+    snprintf(path, sizeof path, "%s/gate.txt", base);
+    check(as_user_open(TUID, TGID, root, path, O_WRONLY | O_CREAT | O_TRUNC, 0644) == -EPERM,
+          "switches fail closed while the allow-set is not registered");
+    {
+        static const int root_pair[] = { 0, 0 };
+        check(as_user_set_allowed(root_pair, 1) == -EACCES,
+              "allow-set registration refuses uid 0");
+        static const int allowed[] = { TUID, TGID, 10002, 10002 };
+        check(as_user_set_allowed(allowed, 2) == 0, "allow-set registered");
+    }
+    check(as_user_open(31337, 31337, root, path, O_WRONLY | O_CREAT | O_TRUNC, 0644) == -EPERM,
+          "identity outside the allow-set is refused");
+    check(as_user_open(TUID, 42424, root, path, O_WRONLY | O_CREAT | O_TRUNC, 0644) == -EPERM,
+          "allowed uid with an unregistered gid is refused (pair match)");
+    check(as_user_mkdirp(0, 0, root, dst, 0755) == -EPERM,
+          "mkdirp refuses uid 0 even as an argument");
+    /* The user-opened fd belongs to the mapped user's own file; the
+     * gate.txt probe never got created. */
+    check(access(path, F_OK) != 0, "refused switch created no file");
     /* The mapped user's private directory, and a root-owned one. */
     snprintf(path, sizeof path, "%s/a", base);
     if (mkdir(path, 0700) != 0 || chown(path, TUID, TGID) != 0) {
@@ -233,12 +257,29 @@ static int root_mode(const char *base, const char *root) {
     snprintf(dst, sizeof dst, "%s/b/rootf2", base);
     check(as_user_rename(TUID, TGID, root, src, dst) == -EACCES,
           "rename in a root-owned directory is denied for the mapped user");
-    check(as_user_rename(0, 0, root, src, dst) == 0,
-          "rename as the root worker succeeds");
+    /* uid 0 is never an allowed identity: the root worker does not switch
+     * through this module at all (the legacy path uses root's own
+     * credentials outside as_user.c), and the allow-set refuses it even
+     * as an explicit argument. */
+    check(as_user_rename(0, 0, root, src, dst) == -EPERM,
+          "rename as uid 0 is refused by the allow-set");
+    /* set the stage for the unlink test with root's own (native) credentials */
+    {
+        int f = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (f < 0) {
+            perror("setup rootf2");
+            return 2;
+        }
+        close(f);
+    }
     check(as_user_unlink(TUID, TGID, root, dst) == -EACCES,
           "unlink in a root-owned directory is denied for the mapped user");
-    check(as_user_unlink(0, 0, root, dst) == 0,
-          "unlink as the root worker succeeds");
+    check(as_user_unlink(0, 0, root, dst) == -EPERM,
+          "unlink as uid 0 is refused by the allow-set");
+    if (unlink(dst) != 0) {
+        perror("teardown rootf2");
+        return 2;
+    }
 
     /* 5. setxattr runs as the mapped user: the user.* xattr write requires
      * write access to the file, which the root worker would bypass. */
@@ -280,7 +321,7 @@ static int root_mode(const char *base, const char *root) {
         return 2;
     }
     snprintf(path, sizeof path, "%s/gshared/f.txt", base);
-    check(as_user_open(TUID, TUID, root, path, O_WRONLY | O_CREAT, 0644) == -EACCES,
+    check(as_user_open(TUID, TGID, root, path, O_WRONLY | O_CREAT, 0644) == -EACCES,
           "open into a group-writable dir is denied: the worker's supplementary groups are dropped");
     check(file_size(path) == -1,
           "no file is created via the worker's supplementary group");
@@ -359,6 +400,16 @@ static int nonroot_mode(void) {
     close(fd);
     snprintf(src2, sizeof src2, "%s/f.txt", base);
     snprintf(dst2, sizeof dst2, "%s/g.txt", base);
+
+    /* Register the allow-set first, so the -EPERM assertions below prove
+     * the capability guard fails closed — not merely the allow-set gate. */
+    {
+        static const int allowed[] = { TUID, TGID };
+        if (as_user_set_allowed(allowed, 1) != 0) {
+            fprintf(stderr, "set_allowed failed\n");
+            return 2;
+        }
+    }
 
     check(as_user_open(TUID, TGID, root, path, O_WRONLY, 0) == -EPERM,
           "open fails closed without CAP_SETUID");

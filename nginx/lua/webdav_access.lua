@@ -56,16 +56,26 @@ end
 -- storage.stage: Read the data, potentially causing the data to be staged from a nearline resource to an online resource. This is a superset of storage.read.
 -- TODO: implement this
 
--- Map the verified token to a local unix account for file ownership.
--- Opt-in via user_mapping in config.json (see nginx/lua/usermap.lua); when
--- disabled, owner is nil and file I/O runs as root (legacy behavior). When
--- enabled, a token that does not resolve to a mapped account is rejected
--- by default (403), not silently served as root.
+-- Map the verified token's `sub` to a POSIX identity via the operator's
+-- mapfile. The token never selects its own identity: matched subs act as
+-- their mapped user; anything else acts as the default user (reads fail
+-- open for any token the issuer signed). Writes fail closed: only an
+-- explicitly mapped sub may change state — the shared default identity
+-- never does, because its writes defeat attribution. When the feature is
+-- disabled, owner is nil and file I/O runs as before (legacy behavior).
 local usermap = require("usermap")
-local owner, owner_err = usermap.resolve(res)
+local owner, owner_err, owner_class, owner_src = usermap.resolve(res)
 if owner_err then
-    ngx.status = ngx.HTTP_FORBIDDEN
+    ngx.status = owner_class == "error" and ngx.HTTP_INTERNAL_SERVER_ERROR or ngx.HTTP_FORBIDDEN
     ngx.say(owner_err)
     return ngx.exit(ngx.OK)
 end
 ngx.ctx.fs_owner = owner
+-- nil owner (feature off) keeps legacy write behavior; fs_owner_writable
+-- gates checksum-xattr backfill on reads (and documents intent elsewhere).
+ngx.ctx.fs_owner_writable = (owner == nil) or (owner_src == "map")
+if owner and not ngx.ctx.fs_owner_writable and (is_create or is_modify) then
+    ngx.status = ngx.HTTP_FORBIDDEN
+    ngx.say("writing requires a token sub listed in the user map")
+    return ngx.exit(ngx.OK)
+end
