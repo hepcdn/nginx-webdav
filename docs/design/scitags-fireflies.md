@@ -238,6 +238,25 @@ in-harness collector or a static file server) — never the live registry
 Default off → pilot on one test node → confirm flows appear on the ESnet
 Stardust SciTags dashboard (the end-to-end proof, as in DC24) → sites opt in.
 
+## Implementation notes (discovered during coding)
+
+- `ngx.ctx` does **not** survive the internal redirects from `/webdav` into
+  the data-plane locations (`/webdav_write`, `/webdav_read`, `/webdav_tpc`),
+  but `ngx.var` does — the SciTag registration made in `webdav_access.lua`
+  is therefore carried in a `$scitags_meta` variable and rehydrated by
+  `ctx_meta()` in `scitags.lua` (same pattern the repo already uses for
+  `$oidc_user`).
+- UDP cosockets cannot be created in `header_filter_by_lua*`,
+  `body_filter_by_lua*`, or `log_by_lua*` (`API disabled in the context
+  of …`), so `emit()` defers those datagrams with `ngx.timer.at(0, …)`.
+  Downloads announce `start` from the header filter and every flow emits
+  `end` from the log phase, so the deferral covers both.
+- The shared-dict flow key and its parser must agree on the
+  `proto|ip:port|ip:port` shape; splitting each half on the *last* colon
+  keeps it IPv6-safe.
+- The `resty.dns.resolver` bundled in the image indexes `nameservers`
+  positionally (`{host, port}`), not with `{address = …}` keys.
+
 ## Decision log
 
 - **2026-12-01 — ACCEPTED (D1): pure-Lua emitter, not a flowd-go sidecar.**

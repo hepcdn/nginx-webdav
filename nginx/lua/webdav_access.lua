@@ -25,6 +25,14 @@ end
 -- Set the oidc_user, for use in access log
 ngx.var.oidc_user = res.sub
 
+-- SciTags firefly labelling: map the verified token + path to a scitag and
+-- stash it on the request context (no-op unless scitags.enabled; never
+-- affects authorization outcomes)
+local scitags_ok, scitags = pcall(require, "scitags")
+if scitags_ok then
+    scitags.annotate(res)
+end
+
 -- From https://github.com/WLCG-AuthZ-WG/common-jwt-profile/blob/master/profile.md#capability-based-authorization-scope
 
 -- storage.read: Read data. Only applies to “online” resources such as disk (as opposed to “nearline” such as tape where the stage authorization should be used in addition).

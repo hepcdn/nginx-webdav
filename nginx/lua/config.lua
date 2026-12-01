@@ -58,6 +58,41 @@ LwIDAQAB
        -- to, have the health check reply this ID. So the test sets the ID and
        -- the service replies with the same number
        health_check_id = -1,
+
+        -- SciTags firefly emitter (docs/design/scitags-fireflies.md).
+        -- Fully opt-in: absent/disabled means byte-for-byte legacy behavior.
+        scitags = {
+            enabled = false,
+            -- UDP firefly collectors; host:port, IPv6 in brackets
+            collectors = { "global.scitags.org:10514" },
+            -- Also send the firefly to the data flow's peer (D8: HEPCDN hosts
+            -- are R&E peering sites, like XRootD/dCache origins)
+            send_to_destination = true,
+            prepend_syslog = true,
+            -- re-announce long-lived flows at this interval (seconds)
+            ongoing_interval = 3600,
+            -- SciTags registry (id encodings). ESnet scitag host, per D12.
+            registry_url = "https://global.scitags.org",
+            registry_cache_ttl = 24,   -- hours
+            registry_refresh = 12,     -- hours
+            -- nameserver used (async, timer-context only) to resolve the
+            -- collector names into the IP cache
+            nameserver = "127.0.0.1:5353",
+            -- nginx config locations scanned for the `resolver` directive
+            -- guard (D4); can name files or directories
+            nginx_conf_paths = { "/etc/nginx/nginx.conf", "/etc/nginx/conf.d" },
+            -- token/path -> experiment name mapping, first match wins
+            experiment_map = {},
+            -- { iss = "...", experiment = "..." } or
+            -- { path_prefix = "atlas", experiment = "..." }
+            -- endpoint method -> registry activity name
+            activity_map = {
+                GET = "download",
+                HEAD = "download",
+                PUT = "upload",
+                COPY = "transfer",
+            },
+        },
     }
 }
 
