@@ -101,10 +101,14 @@ def oidc_mock_idp() -> Iterator[MockIdP]:
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
 
+    # Bind port 0 and read the port back: the gateway containers reach this
+    # IdP via host.docker.internal:<port>, so a kernel-assigned port removes
+    # the fixed-8090 collision with sibling sessions and other stacks
+    # sharing the host. iss must carry the port the containers will use.
     idp = MockIdP(
         public_key_pem=public_pem.decode("ascii"),
         private_key=private_key,
-        iss="http://host.docker.internal:8090/",
+        iss="",  # set below from the bound port
         client_credentials={
             "user123": "user123_client_secret",
             "nginx0": "nginx0_secret",
@@ -112,7 +116,6 @@ def oidc_mock_idp() -> Iterator[MockIdP]:
             "nginx2": "nginx2_secret",
         },
     )
-    server_address = ("", 8090)
 
     class _IdPRequestHandler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -179,7 +182,8 @@ def oidc_mock_idp() -> Iterator[MockIdP]:
             )
             self.wfile.write(response.encode())
 
-    httpd = HTTPServer(server_address, _IdPRequestHandler)
+    httpd = HTTPServer(("", 0), _IdPRequestHandler)
+    idp.iss = f"http://host.docker.internal:{httpd.server_address[1]}/"
     thread = Thread(target=httpd.serve_forever)
     thread.start()
 

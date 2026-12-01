@@ -81,7 +81,19 @@ local function third_party_pull(source_uri, destination_localpath, redirects)
     end
 
     local adler32 = nil
-    err, adler32 = fileutil.sink_to_file(destination_localpath, res.body_reader, true)
+    -- SciTags firefly: the outbound cosocket IS the flow (D10). Announce it
+    -- while the socket is still ours (getfd/getsockname must run before the
+    -- cosocket returns to the pool) and count the bytes pulled from the WAN.
+    -- no-op unless scitags.enabled
+    local scitags_ok, scitags = pcall(require, "scitags")
+    if scitags_ok then
+        scitags.tpc_flow_start(httpc.sock)
+    end
+    local pull_reader = res.body_reader
+    if scitags_ok then
+        pull_reader = scitags.counting_reader(pull_reader, "delta_received")
+    end
+    err, adler32 = fileutil.sink_to_file(destination_localpath, pull_reader, true)
 
     if not adler32 then
         ngx.say("failure: error while receiving data: ", err)

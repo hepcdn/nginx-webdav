@@ -102,6 +102,14 @@ if not reader then
     return exit(ngx.HTTP_INTERNAL_SERVER_ERROR, "failed to get the request body reader")
 end
 
+-- SciTags firefly: announce the upload flow and count received bytes
+-- (no-op unless scitags.enabled)
+local scitags_ok, scitags = pcall(require, "scitags")
+if scitags_ok then
+    scitags.on_upload_start()
+    reader = scitags.counting_reader(reader, "delta_received")
+end
+
 local adler32 = nil
 err, adler32 = fileutil.sink_to_file(file_path, reader)
 if err then

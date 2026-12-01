@@ -7,6 +7,19 @@ local gossip = require("gossip")
 -- if file does not exist, we take the default values
 config.load("/etc/nginx/lua/config.json")
 
+-- SciTags firefly emitter timers (self-gates on scitags.enabled; must run
+-- before the gossip worker-id gate below)
+local scitags_ok, scitags = pcall(require, "scitags")
+if not scitags_ok then
+    ngx.log(ngx.ERR, "scitags: module load failed, fireflies disabled: ", tostring(scitags))
+end
+if scitags_ok then
+    local ok, err = pcall(scitags.init_worker)
+    if not ok then
+        ngx.log(ngx.ERR, "scitags: init_worker failed: ", err)
+    end
+end
+
 -- Only one worker thread needs to manage the gossip timer
 if ngx.worker.id() ~= 0 then
     return
