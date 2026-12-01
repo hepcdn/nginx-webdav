@@ -347,6 +347,11 @@ def setup_server(build_container: None, oidc_mock_idp: MockIdP):
         # container wasn't cleaned up
         "--name",
         "nginx-unit-test-container",
+        # Resolve host.docker.internal (the mock IdP's issuer) explicitly:
+        # runtimes do not agree on injecting it (podman on some hosts/versions
+        # does not), and the suite must work on podman, docker and nerdctl.
+        "--add-host",
+        "host.docker.internal:host-gateway",
     ]
     podman_cmd.append("nginx-webdav")
     container_id = subprocess.check_output(podman_cmd).decode().strip()
@@ -448,6 +453,10 @@ def setup_cluster(build_container: None, oidc_mock_idp: MockIdP):
             "DEBUG=true",
             "--name",
             f"nginx-webdav-test{i}",
+            # see setup_server: do not rely on the runtime injecting
+            # host.docker.internal into /etc/hosts
+            "--add-host",
+            "host.docker.internal:host-gateway",
         ]
         podman_cmd.append("nginx-webdav")
         container_id = subprocess.check_output(podman_cmd).decode().strip()
