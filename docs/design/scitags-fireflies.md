@@ -55,10 +55,14 @@ carries only tuple/IDs/counters — never paths, subjects, tokens, or any claim
 content. This is a hard privacy invariant, not a preference.
 
 Numeric `experiment-id`/`activity-id` encodings come from the SciTags
-registry (JSON), whose endpoint is the `scitags.registry_url` config key.
-**Placeholder:** the shipped default `https://data.scitags.org` did not
-resolve from the developer network during design and is an explicit dummy —
-the author will correct it before production enablement (D6).
+registry (JSON), whose endpoint is the `scitags.registry_url` config key —
+default **`https://global.scitags.org`** (user decision D12; ESnet's scitag
+host, which also serves the global UDP-10514 firefly collector). The registry
+document shape is known from the reference flowd's `FLOW_MAP_API`
+(`experiments`: name→ID map; `activities`: keyed by experiment); the exact
+fetch path/scheme is pinned at implementation — the host resolves from the dev
+network (AAAA-only, `scitag-dev.es.net`) but was not HTTP-reachable from it
+(no IPv6 egress), so live fetches are first exercised at the pilot.
 
 ## Design: pure-Lua emitter
 
@@ -151,7 +155,7 @@ files are safe.
   "send_to_destination": true,
   "prepend_syslog": true,
   "ongoing_interval": 3600,
-  "registry_url": "https://data.scitags.org",
+  "registry_url": "https://global.scitags.org",
   "experiment_map": [
     { "iss": "https://cms-auth.cern.ch", "experiment": "cms" },
     { "path_prefix": "/atlas", "experiment": "atlas" }
@@ -161,8 +165,8 @@ files are safe.
 
 `send_to_destination` defaults to **true**: HEPCDN hosts are assumed to be
 R&E peering sites, so the firefly copy goes to the data flow's peer exactly as
-XRootD/dCache origins do (Q4 → D8). `registry_url` is an explicit
-**placeholder default** — correct it before enabling in production (Q2 → D6).
+XRootD/dCache origins do (Q4 → D8). `registry_url` defaults to
+`https://global.scitags.org`, the deployment value (D6 as amended by D12).
 
 ### Failure posture
 
@@ -256,11 +260,10 @@ Stardust SciTags dashboard (the end-to-end proof, as in DC24) → sites opt in.
 - **2026-12-01 — ACCEPTED (D5, Q1): issuer-first experiment attribution.**
   `iss` decides first (attested by the verified JWT); top-level path prefix is
   the fallback for multi-experiment sites under one issuer.
-- **2026-12-01 — ACCEPTED (D6, Q2): `registry_url` is a config knob with an
-  explicit dummy default** (`https://data.scitags.org`, unresolved from the dev
-  network) that the author will fix before production. Tests inject a registry
-  fixture; the live registry is never a test dependency; no vendored prod
-  snapshot (encodings change; stale snapshots silently mis-tag).
+- **2026-12-01 — ACCEPTED (D6, Q2): `registry_url` is a config knob** whose
+  initial default was an acknowledged dummy, fixed later (see D12). Tests
+  inject a registry fixture; the live registry is never a test dependency; no
+  vendored prod snapshot (encodings change; stale snapshots silently mis-tag).
 - **2026-12-01 — ACCEPTED (D7, Q3): QUIC fireflies follow the spec** (UDP
   4-tuple, `protocol: "udp"`). HTTP/3 connection-migration issues are ignored
   until h3 sees real use.
@@ -276,9 +279,18 @@ Stardust SciTags dashboard (the end-to-end proof, as in DC24) → sites opt in.
   (D3), no blocking fallback of any kind.
 - **2026-12-01 — ACCEPTED (D11, Q7): NAT/STUN source-address rewriting is out
   of scope for v1**; revisit with the flowd-go v2.
+- **2026-12-01 — ACCEPTED (D12): `registry_url` set to
+  `https://global.scitags.org`** (user instruction), superseding the
+  `data.scitags.org` placeholder of D6. The host is ESnet's scitag
+  infrastructure (resolves AAAA-only to `scitag-dev.es.net`; also serves the
+  global UDP-10514 collector). Not HTTP-reachable from the dev network (no
+  IPv6 egress) — exact registry document path pinned at implementation,
+  verified at the pilot. Nodes need working IPv6 (or the name gains an A
+  record) for live registry fetches; the emit path is unaffected (cached IDs;
+  fetch failure only blocks fresh lookups, never transfers).
 
 ## Open questions
 
-None — Q1–Q7 were all resolved on 2026-12-01; see decision log D5–D11. The
-one standing action item is fixing the `registry_url` placeholder (D6) before
-production enablement.
+None outstanding. The one implementation-time unknown is the exact registry
+document path/scheme on `global.scitags.org` (D12) — pinned during
+implementation, verified at the pilot.
