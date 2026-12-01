@@ -285,9 +285,10 @@ Stardust SciTags dashboard (the end-to-end proof, as in DC24) → sites opt in.
   infrastructure (resolves AAAA-only to `scitag-dev.es.net`; also serves the
   global UDP-10514 collector). Not HTTP-reachable from the dev network (no
   IPv6 egress) — exact registry document path pinned at implementation,
-  verified at the pilot. Nodes need working IPv6 (or the name gains an A
-  record) for live registry fetches; the emit path is unaffected (cached IDs;
-  fetch failure only blocks fresh lookups, never transfers).
+  verified at the pilot. AAAA-only is fine by deployment reality: **~99.9999%
+  of HEPCDN data flows over IPv6** (user confirmation, 2026-12-01), so nodes
+  natively have v6 connectivity. The emit path is unaffected either way
+  (cached IDs; fetch failure only blocks fresh lookups, never transfers).
 
 ## Open questions
 
