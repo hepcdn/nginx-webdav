@@ -1,5 +1,0 @@
-nginx/lua/config.json
-*.pyc
-data/
-.vscode/
-site.conf
