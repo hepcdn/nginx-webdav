@@ -184,7 +184,7 @@ def _base_config(oidc_mock_idp, reg_port, collector_port, overrides=None):
     }
 
 
-def _run_container(config, config_path, container_name):
+def _run_container(config, config_path, container_name, extra_args=None):
     with open(config_path, "w") as f:
         json.dump(config, f)
     cmd = [
@@ -195,8 +195,10 @@ def _run_container(config, config_path, container_name):
         "--add-host", "host.docker.internal:host-gateway",
         "--name", container_name,
         "-e", "DEBUG=true",
-        "nginx-webdav",
     ]
+    if extra_args:
+        cmd += list(extra_args)
+    cmd.append("nginx-webdav")
     container_id = subprocess.check_output(
         cmd, stderr=subprocess.PIPE).decode().strip()
     out = subprocess.check_output(
@@ -555,11 +557,12 @@ def validator_env(build_container, oidc_mock_idp):
     config_path = "nginx/lua/config-scitags-xcontainer.json"
     config = _base_config(oidc_mock_idp, reg_port, 0,
                           {"collectors": [f"{validator_ip}:10514"]})
+    # join FF_NET at run time: podman refuses `network connect` on a
+    # running pasta-backed container, and host.docker.internal
+    # (--add-host host-gateway, in _run_container) resolves on any network
     gw_id, gw_port = _run_container(config, config_path,
-                                    "nginx-scitags-xcontainer")
-    # second interface: the gateway reaches the validator over FF_NET while
-    # keeping host.docker.internal (registry fixture, IdP) via its default
-    subprocess.check_call(["podman", "network", "connect", FF_NET, gw_id])
+                                    "nginx-scitags-xcontainer",
+                                    extra_args=["--network", FF_NET])
     try:
         yield {
             "url": f"http://localhost:{gw_port}/webdav",
