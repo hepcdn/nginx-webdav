@@ -17,6 +17,11 @@
 # Verify:     ./verify.sh
 # Tear down:  ./teardown.sh     (stack + images + generated state;
 #                                CONTAINER_RUNTIME=podman uses podman)
+#
+# Published host ports bind to 127.0.0.1 ONLY: the mock IdP's /mint endpoint
+# signs any scope without authentication, so the stack must never be
+# reachable from the rest of the network (a LAN-reachable /mint would let
+# anyone mint storage.create:/ and write to the nodes).
 
 name: hepcdn-test
 
@@ -34,6 +39,13 @@ x-node: &node
     # nginx/ of this repository (this file lives in test-harness/)
     context: ../nginx
     dockerfile: nginx.dockerfile
+    args:
+      # Keep the harness on the base image this checkout describes: CI
+      # computes the same content-hash tag as ci.yml/cd.yml and exports it
+      # as BASE_TAG (building the base locally when it is not published
+      # yet). The fallback default mirrors the ARG in nginx/nginx.dockerfile
+      # - keep the two in sync.
+      BASE_TAG: ${BASE_TAG:-resty-1.31.8.1-cb221b1230c6}
   depends_on:
     - idp
   restart: unless-stopped
@@ -55,7 +67,7 @@ services:
       - ./hepcdn_http.py:/hepcdn_http.py:ro
       - ./run/tok:/tok
     ports:
-      - "20443:8443"
+      - "127.0.0.1:20443:8443"
     restart: unless-stopped
 
   node-eu-1:
@@ -73,7 +85,7 @@ services:
       - ./certs/ca-bundle-dir:/etc/grid-security/certificates:ro
       - node-eu-1-storage:/var/www/webdav
     ports:
-      - "20081:8080"
+      - "127.0.0.1:20081:8080"
 
   node-eu-2:
     <<: *node
@@ -90,7 +102,7 @@ services:
       - ./certs/ca-bundle-dir:/etc/grid-security/certificates:ro
       - node-eu-2-storage:/var/www/webdav
     ports:
-      - "20082:8080"
+      - "127.0.0.1:20082:8080"
 
   node-us-1:
     <<: *node
@@ -107,7 +119,7 @@ services:
       - ./certs/ca-bundle-dir:/etc/grid-security/certificates:ro
       - node-us-1-storage:/var/www/webdav
     ports:
-      - "20083:8080"
+      - "127.0.0.1:20083:8080"
 
   node-us-2:
     <<: *node
@@ -124,7 +136,7 @@ services:
       - ./certs/ca-bundle-dir:/etc/grid-security/certificates:ro
       - node-us-2-storage:/var/www/webdav
     ports:
-      - "20084:8080"
+      - "127.0.0.1:20084:8080"
 
 volumes:
   node-eu-1-storage:
