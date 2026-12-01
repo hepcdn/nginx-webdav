@@ -32,41 +32,6 @@ LIFECYCLE_STATE = {"start", "ongoing", "end"}
 TPC_BODY = b"TPC source payload " * 200  # 3800 bytes
 
 
-def _free_port():
-    # Availability probe only (e.g. for conftest's fixed 8090 IdP port).
-    # Anything we bind ourselves must bind port 0 and read the number back:
-    # probe-then-bind races with sibling agent sessions' docker containers
-    # on this shared host.
-    s = socket.socket()
-    try:
-        s.bind(("", 0))
-        return True
-    except OSError:
-        return False
-    finally:
-        s.close()
-
-
-def _port_is_free(port: int) -> bool:
-    # Mirror conftest's HTTPServer (allow_reuse_address=True): a TIME_WAIT
-    # socket from a just-exited sibling must not read as "busy".
-    s = socket.socket()
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        s.bind(("", port))
-        return True
-    except OSError:
-        return False
-    finally:
-        s.close()
-
-
-if not _port_is_free(8090):
-    # conftest's MockIdP hard-codes 8090; a sibling session holds it.
-    pytest.skip("port 8090 busy (sibling test session)",
-                allow_module_level=True)
-
-
 def _make_httpd():
     """HTTPServer on a kernel-assigned port (port 0 — no bind race)."""
     return HTTPServer(("", 0), FixtureHandler)
@@ -512,3 +477,188 @@ def test_disabled_means_silent(build_container, oidc_mock_idp):
             pass
         collector.close()
         httpd.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Cross-container: fireflies are delivered to a SEPARATE collector container
+# (same image, stream-only nginx config) which validates every datagram
+# itself — schema, lifecycle pairing, usage monotonicity — and the test
+# asserts the validator's own verdicts. Unlike the host-side UDPCollector
+# used above, the datagrams here traverse two container boundaries.
+
+VALIDATOR_OK_RE = re.compile(
+    r"FIREFLY-OK state=(\w+) proto=(\w+) src=(\S+) dst=(\S+) "
+    r"exp=(\d+) act=(\d+) sent=(\S+) recv=(\S+) open=(\d+)")
+
+
+def _validator_logs(name):
+    return subprocess.check_output(
+        ["podman", "logs", name], stderr=subprocess.STDOUT).decode()
+
+
+def _container_ip(name):
+    out = subprocess.check_output([
+        "podman", "inspect", "-f",
+        "{{range $k, $v := .NetworkSettings.Networks}}"
+        "{{if $v.IPAddress}}{{print $v.IPAddress \"\\n\"}}{{end}}{{end}}",
+        name]).decode()
+    ips = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    assert ips, f"no container IP for {name}"
+    return ips[0]
+
+
+@pytest.fixture(scope="module")
+def validator_env(build_container, oidc_mock_idp):
+    """Validator container + gateway container pointed at it.
+
+    Delivery is gateway-IP -> validator-IP over the container bridge (the
+    gateway's collector is the validator's container IP). Host-published
+    ports are deliberately NOT used: they bind loopback only, and
+    container->172.17.0.1:published traffic matches nothing.
+    """
+    _remove_container("nginx-firefly-validator")
+    here = os.path.abspath("tests")
+    subprocess.check_output([
+        "podman", "run", "-d", "--name", "nginx-firefly-validator",
+        "-v", f"{here}/firefly_validator.conf:/validator.conf:ro",
+        "-v", f"{here}/firefly_validator.lua:/validator.lua:ro",
+        "--entrypoint", "/usr/local/openresty/nginx/sbin/nginx",
+        "nginx-webdav", "-c", "/validator.conf",
+    ], stderr=subprocess.PIPE)
+
+    for _ in range(50):
+        try:
+            validator_ip = _container_ip("nginx-firefly-validator")
+            break
+        except AssertionError:
+            time.sleep(0.2)
+    else:
+        raise RuntimeError("validator container got no IP")
+
+    httpd = _make_httpd()
+    reg_port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    config_path = "nginx/lua/config-scitags-xcontainer.json"
+    config = _base_config(oidc_mock_idp, reg_port, 0,
+                          {"collectors": [f"{validator_ip}:10514"]})
+    gw_id, gw_port = _run_container(config, config_path,
+                                    "nginx-scitags-xcontainer")
+    try:
+        yield {
+            "url": f"http://localhost:{gw_port}/webdav",
+            "validator_name": "nginx-firefly-validator",
+            "validator_ip": validator_ip,
+            "gw_container_id": gw_id,
+            "reg_port": reg_port,
+        }
+    finally:
+        _remove_container("nginx-scitags-xcontainer")
+        _remove_container("nginx-firefly-validator")
+        try:
+            os.remove(config_path)
+        except FileNotFoundError:
+            pass
+        httpd.shutdown()
+
+
+def _validator_verdicts(env):
+    logs = _validator_logs(env["validator_name"])
+    parsed = []
+    for m in VALIDATOR_OK_RE.finditer(logs):
+        (state, proto, src, dst, exp, act, sent, recv, open_) = m.groups()
+        parsed.append({"state": state, "proto": proto, "src": src,
+                       "dst": dst, "exp": int(exp), "act": int(act),
+                       "sent": sent, "recv": recv, "open": int(open_)})
+    invalid = [ln for ln in logs.splitlines() if "FIREFLY-INVALID" in ln]
+    return parsed, invalid
+
+
+def test_fireflies_cross_container_validator(validator_env,
+                                             wlcg_create_header,
+                                             wlcg_read_header):
+    """PUT+GET fireflies reach an independent collector CONTAINER which
+    validates them on its own; the test asserts that container's verdicts
+    (zero INVALID), the start→end pairing in delivery order, the activity/
+    experiment scitags, byte counts, and the D9 tuple orientation."""
+    env = validator_env
+    url = env["url"]
+    payload = b"xcontainer firefly payload" * 400  # 10400 bytes
+
+    def verdicts_until(pred, timeout=8.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            parsed, invalid = _validator_verdicts(env)
+            if pred(parsed):
+                return parsed, invalid
+            time.sleep(0.5)
+        return _validator_verdicts(env)
+
+    # bootstrap (registry/collector resolution) is async; re-PUT until the
+    # validator reports an upload pair.
+    name = None
+    for attempt in range(8):
+        name = f"xcont-{uuid.uuid4().hex}.dat"
+        r = httpx.put(f"{url}/{name}", content=payload,
+                      headers=wlcg_create_header, timeout=30)
+        assert r.status_code in (201, 204), r.text
+
+        def upload_ready(parsed):
+            up = [p for p in parsed if p["act"] == 2]
+            return any(p["state"] == "start" for p in up) and \
+                any(p["state"] == "end" for p in up)
+
+        parsed, invalid = verdicts_until(upload_ready)
+        if upload_ready(parsed):
+            break
+        time.sleep(1)
+    else:
+        gw_logs = subprocess.check_output(
+            ["podman", "logs", env["gw_container_id"]],
+            stderr=subprocess.STDOUT).decode()
+        val_logs = _validator_logs(env["validator_name"])
+        raise AssertionError(
+            "validator container never saw an upload pair.\n"
+            "== gateway scitags lines ==\n"
+            + "\n".join(l for l in gw_logs.splitlines() if "scitags" in l)
+            [-2500:]
+            + "\n== gateway log tail ==\n" + gw_logs[-1500:]
+            + "\n== validator log tail ==\n" + val_logs[-1500:])
+
+    r = httpx.get(f"{url}/{name}", headers=wlcg_read_header, timeout=30)
+    assert r.status_code == 200
+
+    def dl_ready(parsed):
+        return any(p["act"] == 1 and p["state"] == "end" for p in parsed)
+
+    parsed, invalid = verdicts_until(dl_ready, timeout=15)
+
+    # --- the validator's own judgement is the primary assertion ----------
+    assert invalid == [], \
+        f"validator rejected {len(invalid)} datagram(s):\n" + \
+        "\n".join(invalid[:3])
+    assert parsed, "validator logged no FIREFLY-OK lines"
+
+    # --- delivery-level assertions on its parsed verdict lines -----------
+    up = [p for p in parsed if p["act"] == 2]
+    up_states = [p["state"] for p in up]
+    assert "start" in up_states and "end" in up_states
+    # delivery order: an upload episode starts before it ends
+    assert up_states.index("start") < up_states.index("end")
+    up_end = up[up_states.index("end")]
+    assert up_end["exp"] == 3 and up_end["recv"] == str(len(payload))
+    # upload flows terminate at the gateway's server port
+    assert up_end["dst"].endswith(":8080"), up_end
+
+    down = [p for p in parsed if p["act"] == 1]
+    dn_states = [p["state"] for p in down]
+    assert "end" in dn_states
+    dn_end = down[dn_states.index("end")]
+    assert dn_end["exp"] == 3 and dn_end["sent"] == str(len(payload))
+    # D9 orientation: a download ORIGINATES at the gateway's server port
+    assert dn_end["src"].endswith(":8080"), dn_end
+    assert dn_end["dst"] != dn_end["src"]
+
+    # every flow the validator opened was closed by the time we finished
+    assert parsed[-1]["open"] == 0, \
+        f"validator still has open flows after download end: {parsed[-1]}"

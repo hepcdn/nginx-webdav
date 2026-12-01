@@ -67,12 +67,13 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="module")
 def peer_server() -> Iterable[str]:
-    server_address = ("", 8081)
-    httpd = HTTPServer(server_address, RequestHandler)
+    # kernel-assigned port (read back) — a fixed port races sibling test
+    # sessions and other stacks sharing this host.
+    httpd = HTTPServer(("", 0), RequestHandler)
     thread = Thread(target=httpd.serve_forever)
     thread.start()
 
-    yield "http://host.docker.internal:8081"
+    yield f"http://host.docker.internal:{httpd.server_address[1]}"
 
     httpd.shutdown()
     thread.join()

@@ -239,6 +239,14 @@ Default off → pilot on one test node → confirm flows appear on the ESnet
 Stardust SciTags dashboard (the end-to-end proof, as in DC24) → sites opt in.
 
 ## Implementation notes (discovered during coding)
+- The e2e suite includes a **cross-container delivery test**: a second
+  container (same image, stream-only config, `tests/firefly_validator.*`)
+  receives the fireflies on UDP 10514 over the container bridge and
+  validates them independently — schema, start/end pairing per flow,
+  usage monotonicity — logging a per-datagram verdict the test asserts.
+  The gateway's collector is the validator's container IP: host-published
+  ports are loopback-only, so container→gateway-IP traffic never reaches
+  them (this topology also mirrors a real standalone collector).
 
 - `ngx.ctx` does **not** survive the internal redirects from `/webdav` into
   the data-plane locations (`/webdav_write`, `/webdav_read`, `/webdav_tpc`),
