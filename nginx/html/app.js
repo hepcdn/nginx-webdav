@@ -180,7 +180,11 @@ class WebDAVApp {
 
       const data = await response.json();
       this.displayGossipData(data);
-      this.setGossipStatus("Data loaded successfully", "success");
+      const count = Array.isArray(data) ? data.length : 0;
+      this.setGossipStatus(
+        `Data loaded successfully (${count} host${count === 1 ? "" : "s"})`,
+        "success"
+      );
     } catch (error) {
       console.error("Error loading gossip data:", error);
       this.setGossipStatus("Error loading data: " + error.message, "error");
@@ -189,7 +193,95 @@ class WebDAVApp {
 
   displayGossipData(data) {
     const container = document.getElementById("gossip-data");
-    container.innerHTML = `<pre>${JSON.stringify(data, null, 2)}</pre>`;
+    container.innerHTML = "";
+
+    // Fallback: anything unexpected gets dumped raw
+    if (!Array.isArray(data)) {
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(data, null, 2);
+      container.appendChild(pre);
+      return;
+    }
+
+    const hosts = [...data].sort((a, b) =>
+      String(a.name).localeCompare(String(b.name))
+    );
+
+    const summary = document.createElement("p");
+    summary.className = "host-summary";
+    summary.textContent = `${hosts.length} host${hosts.length === 1 ? "" : "s"} in the gossip cluster`;
+    container.appendChild(summary);
+
+    const table = document.createElement("table");
+    table.className = "host-table";
+    const headRow = document.createElement("tr");
+    for (const label of ["Host", "Status", "Version", "Failures", "Last Update"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      headRow.appendChild(th);
+    }
+    table.appendChild(headRow);
+
+    for (const host of hosts) {
+      const d = host.data || {};
+      const row = document.createElement("tr");
+
+      const nameCell = document.createElement("td");
+      nameCell.className = "host-name";
+      nameCell.textContent = host.name;
+      row.appendChild(nameCell);
+
+      const status = d.status || "unknown";
+      const statusCell = document.createElement("td");
+      const badge = document.createElement("span");
+      badge.className = "badge " + this.statusBadgeClass(status);
+      badge.textContent = status;
+      statusCell.appendChild(badge);
+      row.appendChild(statusCell);
+
+      const versionCell = document.createElement("td");
+      versionCell.textContent = d.server_version || "unknown";
+      row.appendChild(versionCell);
+
+      const failuresCell = document.createElement("td");
+      failuresCell.textContent =
+        d.failures != null ? String(d.failures) : "0";
+      row.appendChild(failuresCell);
+
+      const updatedCell = document.createElement("td");
+      updatedCell.textContent = this.formatTimestamp(d.timestamp);
+      row.appendChild(updatedCell);
+
+      table.appendChild(row);
+    }
+    container.appendChild(table);
+
+    const details = document.createElement("details");
+    details.className = "raw-json";
+    const detailsSummary = document.createElement("summary");
+    detailsSummary.textContent = "Raw gossip data";
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(data, null, 2);
+    details.appendChild(detailsSummary);
+    details.appendChild(pre);
+    container.appendChild(details);
+  }
+
+  statusBadgeClass(status) {
+    if (status === "alive") return "badge-alive";
+    if (status === "unknown") return "badge-unknown";
+    return "badge-failed";
+  }
+
+  formatTimestamp(ts) {
+    if (!ts || ts <= 0) return "never";
+    const date = new Date(ts * 1000);
+    const ageSec = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+    let age;
+    if (ageSec < 60) age = `${ageSec}s ago`;
+    else if (ageSec < 3600) age = `${Math.floor(ageSec / 60)}m ago`;
+    else age = `${Math.floor(ageSec / 3600)}h ago`;
+    return `${date.toLocaleString()} (${age})`;
   }
 
   setGossipStatus(message, type) {
