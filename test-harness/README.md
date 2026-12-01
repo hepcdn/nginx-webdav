@@ -67,11 +67,14 @@ volumes — not the images or the generated state.)
 | `podman` | `podman compose` | needs a running podman machine |
 | `nerdctl` | `nerdctl compose` | nerdctl + containerd directly (no dockerd); e.g. Rancher Desktop |
 
-`setup.sh` and `verify.sh` additionally verify that the **published ports
-are reachable from the host** (20443 IdP, 20081-20084 nodes, TLS against
-the test CA): in-cluster health does not prove that, because host-side
-port forwarding is a separate layer that can be wedged while everything
-inside the compose network works.
+`setup.sh` and `verify.sh` additionally check that the **published ports
+are reachable from the host** (20443 IdP, 20081-20084 nodes, all bound to
+127.0.0.1, TLS against the test CA): in-cluster health does not prove that,
+because host-side port forwarding is a separate layer that can be wedged
+while everything inside the compose network works. `setup.sh` only *warns*
+when this fails (publishing has multi-minute ECONNREFUSED windows on some
+runtimes); `verify.sh` treats it as fatal. The helpers are shared via
+`lib.sh` (timeout: `HARNESS_HOST_PORT_TIMEOUT`, default 90s).
 
 **nerdctl / Rancher Desktop.** Rancher Desktop with containerd
 integration provides a ready containerd plus a `nerdctl` wrapper in
@@ -83,22 +86,23 @@ default), so no extra flags are needed; elsewhere nerdctl honours
 `NERDCTL_HOST` / `NERDCTL_NAMESPACE` for other containerd instances.
 
 If the published-port check fails on this runtime, the usual cause is a
-stale/stuck RD VM agent (see the pitfall below). On an RD host the
-scripts then restart Rancher Desktop automatically via
-`rd-recover.sh` (bounded `rdctl shutdown` → app quit → kill orphaned
-`limactl` processes → relaunch → wait for containerd) and re-check.
-Set `HARNESS_NO_RD_RESTART=1` to opt out of the automatic restart and
-just get the failure.
+stale/stuck RD VM agent (see the pitfall below). The scripts then print
+the fix (fully quit and relaunch Rancher Desktop) but do **not** restart
+it by default: `rd-recover.sh` kills the VM, taking down every other
+workload in it. Run with `HARNESS_RD_RESTART=1` to opt in to the automatic
+recovery (bounded `rdctl shutdown` → app quit → kill orphaned `limactl`
+processes → relaunch → wait for containerd) and re-check.
 
 ## Layout
 
 | Path | Purpose |
 |---|---|
 | `docker-compose.yml` | idp + node-eu-1..node-us-2 (shared image, per-node cert/config/volume) |
-| `setup.sh` | generates everything below, then `<runtime> compose up -d --build` (docker by default; `CONTAINER_RUNTIME=podman`/`nerdctl` for those), then verifies host port forwarding |
-| `verify.sh` | end-to-end check (exit 0 = cluster fully functional); steps 1-4 in-cluster via the IdP container, step 5 host port forwarding |
+| `setup.sh` | generates everything below, then `<runtime> compose up -d --build` (docker by default; `CONTAINER_RUNTIME=podman`/`nerdctl` for those), then warns if host port forwarding is down |
+| `verify.sh` | end-to-end check (exit 0 = cluster fully functional); steps 1-4 in-cluster via the IdP container, step 5 host port forwarding (hard check) |
+| `lib.sh` | shared host-port-check helpers (sourced by `setup.sh` and `verify.sh`) |
 | `teardown.sh` | full teardown: `compose down -v` (containers/network/volumes) + image removal + generated state (`certs/`, `config/`, `run/`); `--keep-images` keeps the images |
-| `rd-recover.sh` | restarts Rancher Desktop to restore host port forwarding (used by `setup.sh`/`verify.sh` when the port check fails on an RD host) |
+| `rd-recover.sh` | restarts Rancher Desktop to restore host port forwarding (used by `setup.sh`/`verify.sh` on an RD host only when opted in with `HARNESS_RD_RESTART=1`; kills other VM workloads) |
 | `hepcdn_http.py` | urllib HTTP helper (mint/health/gossip/put/get/copy); host or `IN_CLUSTER=1` mode |
 | `tests/test_idp.py` | standalone mock-IdP test (stdlib + optional `cryptography`), hits the live IdP on :20443 |
 | `mock-idp/` | mock OIDC IdP: `POST /token` (client_credentials, what the nodes call), `POST /mint` (test backdoor for client tokens), `GET /.well-known/openid-configuration` |
