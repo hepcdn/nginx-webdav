@@ -1,8 +1,8 @@
 name: Test harness (compose cluster + TPC copy)
 
 # Brings up the self-contained docker-compose test cluster (test-harness/),
-# waits for it to be ready, and TPC-copies data between nodes (node1 -> node2
-# -> node3) with byte-level verification. Runs the same script a developer
+# waits for it to be ready, and TPC-copies data between nodes (node-eu-1 -> node-eu-2
+# -> node-us-1) with byte-level verification. Runs the same script a developer
 # runs locally: test-harness/tpc-copy-test.sh
 #
 # Path-filtered: the job compiles OpenResty from source (nginx/nginx.dockerfile),
@@ -39,7 +39,7 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: TPC copy test (setup + readiness wait + copy node1->node2->node3)
+      - name: TPC copy test (setup + readiness wait + copy node-eu-1->node-eu-2->node-us-1)
         run: bash test-harness/tpc-copy-test.sh
 
       - name: Full e2e verification (health, auth, gossip, WebDAV+TPC, host ports)

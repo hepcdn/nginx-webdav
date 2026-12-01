@@ -3,8 +3,8 @@
 #   1. bring the cluster up        (./setup.sh: certs + per-node config + compose up --build)
 #   2. wait for ready              (IdP mints tokens, 4/4 nodes healthy,
 #                                   4/4 gossip peer view on every node)
-#   3. copy data between instances (PUT node1 -> TPC COPY node1->node2 ->
-#                                   TPC COPY node2->node3, verifying the
+#   3. copy data between instances (PUT node-eu-1 -> TPC COPY node-eu-1->node-eu-2 ->
+#                                   TPC COPY node-eu-2->node-us-1, verifying the
 #                                   copied bytes on every destination)
 #
 # Usage:
@@ -36,7 +36,7 @@ now() { date +%s; }
 # Container runtime: docker by default; CONTAINER_RUNTIME=podman|nerdctl
 # switches to that runtime + its compose subcommand. It must match the
 # runtime the cluster was started with (fixed container names:
-# hepcdn-idp, hepcdn-node1..4).
+# hepcdn-idp, hepcdn-node-{eu,us}-{1,2}).
 RUNTIME="${CONTAINER_RUNTIME:-docker}"
 case "$RUNTIME" in
   docker|podman|nerdctl) ;;
@@ -157,27 +157,27 @@ sys.stdout.write("".join(random.choice(alphabet) for _ in range(int(sys.argv[1])
 [[ -n "$PAYLOAD" ]] || fail "payload generation failed"
 FNAME="tpc-test-$$.txt"
 
-echo "==> PUT node1 /webdav/$FNAME"
+echo "==> PUT node-eu-1 /webdav/$FNAME"
 put=$(runpy put 1 "/webdav/$FNAME" rw "$PAYLOAD" | head -1)
-[[ "$put" == "201" ]] || fail "PUT to node1 returned $put"
+[[ "$put" == "201" ]] || fail "PUT to node-eu-1 returned $put"
 
-got1=$(runpy get 1 "/webdav/$FNAME" rw) || fail "GET node1 failed"
-[[ "$got1" == "$PAYLOAD" ]] || fail "GET node1: payload does not match (source round-trip)"
-echo "  node1 round-trip OK (${#PAYLOAD} bytes)"
+got1=$(runpy get 1 "/webdav/$FNAME" rw) || fail "GET node-eu-1 failed"
+[[ "$got1" == "$PAYLOAD" ]] || fail "GET node-eu-1: payload does not match (source round-trip)"
+echo "  node-eu-1 round-trip OK (${#PAYLOAD} bytes)"
 
-echo "==> TPC COPY node1 -> node2"
-copy=$(runpy copy 2 "/webdav/$FNAME" rw "https://node1:8080/webdav/$FNAME" rw | head -1)
-[[ "$copy" == "202" ]] || fail "TPC COPY node1->node2 returned $copy"
-got2=$(runpy get 2 "/webdav/$FNAME" rw) || fail "GET node2 failed"
-[[ "$got2" == "$PAYLOAD" ]] || fail "GET node2: copied data does not match (got ${#got2} bytes, want ${#PAYLOAD})"
-echo "  node2 copy verified (${#got2} bytes)"
+echo "==> TPC COPY node-eu-1 -> node-eu-2"
+copy=$(runpy copy 2 "/webdav/$FNAME" rw "https://node-eu-1:8080/webdav/$FNAME" rw | head -1)
+[[ "$copy" == "202" ]] || fail "TPC COPY node-eu-1->node-eu-2 returned $copy"
+got2=$(runpy get 2 "/webdav/$FNAME" rw) || fail "GET node-eu-2 failed"
+[[ "$got2" == "$PAYLOAD" ]] || fail "GET node-eu-2: copied data does not match (got ${#got2} bytes, want ${#PAYLOAD})"
+echo "  node-eu-2 copy verified (${#got2} bytes)"
 
-echo "==> TPC COPY node2 -> node3"
-copy=$(runpy copy 3 "/webdav/$FNAME" rw "https://node2:8080/webdav/$FNAME" rw | head -1)
-[[ "$copy" == "202" ]] || fail "TPC COPY node2->node3 returned $copy"
-got3=$(runpy get 3 "/webdav/$FNAME" rw) || fail "GET node3 failed"
-[[ "$got3" == "$PAYLOAD" ]] || fail "GET node3: copied data does not match (got ${#got3} bytes, want ${#PAYLOAD})"
-echo "  node3 copy verified (${#got3} bytes)"
+echo "==> TPC COPY node-eu-2 -> node-us-1"
+copy=$(runpy copy 3 "/webdav/$FNAME" rw "https://node-eu-2:8080/webdav/$FNAME" rw | head -1)
+[[ "$copy" == "202" ]] || fail "TPC COPY node-eu-2->node-us-1 returned $copy"
+got3=$(runpy get 3 "/webdav/$FNAME" rw) || fail "GET node-us-1 failed"
+[[ "$got3" == "$PAYLOAD" ]] || fail "GET node-us-1: copied data does not match (got ${#got3} bytes, want ${#PAYLOAD})"
+echo "  node-us-1 copy verified (${#got3} bytes)"
 
 echo
-echo "TPC COPY TEST PASSED: ${#PAYLOAD} bytes PUT to node1, TPC-copied node1 -> node2 -> node3, bytes verified on each node"
+echo "TPC COPY TEST PASSED: ${#PAYLOAD} bytes PUT to node-eu-1, TPC-copied node-eu-1 -> node-eu-2 -> node-us-1, bytes verified on each node"

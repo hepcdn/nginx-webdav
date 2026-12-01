@@ -66,7 +66,7 @@ done
 # Sanity: nothing from this stack may be left running under this runtime.
 # (If it was started by the OTHER runtime, it is invisible here and this
 # check passes while the other runtime's containers keep running.)
-leftover=$($RUNTIME ps --format '{{.Names}}' 2>/dev/null | grep -E '^(hepcdn-idp|hepcdn-node[1-4])$' || true)
+leftover=$($RUNTIME ps --format '{{.Names}}' 2>/dev/null | grep -E '^(hepcdn-idp|hepcdn-node-(eu|us)-[12])$' || true)
 if [[ -n "$leftover" ]]; then
   echo "FAIL: containers still running under $RUNTIME (started by another runtime?)" >&2
   printf '%s\n' "$leftover" >&2

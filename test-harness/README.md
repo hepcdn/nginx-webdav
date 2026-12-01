@@ -1,24 +1,24 @@
 # HEPCDN test cluster (self-contained, docker/podman/nerdctl compose)
 
-Four `hepcdn/nginx-webdav` storage gateways (`node1`..`node4`) federated as one
+Four `hepcdn/nginx-webdav` storage gateways (`node-eu-1`..`node-us-2`) federated as one
 gossip cluster, all trusting a single mock OIDC IdP and one self-signed test CA.
 No external services are required — the IdP, the CA and all certificates live
 here; the node images are built from the `nginx/` directory of **this
 repository** (whatever commit is checked out).
 
 ```
-        +-----------+        +----------------+  https://localhost:20081
-        |   idp     |        |   node1        |
-        | :20443    |<:=====>| node2  :20082  |
-        +-----------+  (TLS, | node3  :20083  |    gossip + TPC over
-              shared CA      | node4  :20084  |    https, CA-verified
-                             +----------------+
+        +-----------+        +------------------+  https://localhost:20081
+        |   idp     |        | node-eu-1 :20081 |
+        | :20443    |<:=====>| node-eu-2 :20082 |   gossip + TPC over
+        +-----------+  (TLS, | node-us-1 :20083 |   https, CA-verified
+              shared CA      | node-us-2 :20084 |
+                             +------------------+
 ```
 
 Host ports are all >20000 on purpose: this host runs other services
 (k8s, etc.) on the low ports. Container-internal ports stay 8443 (IdP)
 and 8080 (nodes); all cluster-internal names/URLs (`idp:8443`,
-`nodeN:8080`) are unchanged.
+`node-{eu,us}-N:8080`) are unchanged.
 
 ## Quickstart
 
@@ -94,7 +94,7 @@ just get the failure.
 
 | Path | Purpose |
 |---|---|
-| `docker-compose.yml` | idp + node1..node4 (shared image, per-node cert/config/volume) |
+| `docker-compose.yml` | idp + node-eu-1..node-us-2 (shared image, per-node cert/config/volume) |
 | `setup.sh` | generates everything below, then `<runtime> compose up -d --build` (docker by default; `CONTAINER_RUNTIME=podman`/`nerdctl` for those), then verifies host port forwarding |
 | `verify.sh` | end-to-end check (exit 0 = cluster fully functional); steps 1-4 in-cluster via the IdP container, step 5 host port forwarding |
 | `teardown.sh` | full teardown: `compose down -v` (containers/network/volumes) + image removal + generated state (`certs/`, `config/`, `run/`); `--keep-images` keeps the images |
@@ -103,7 +103,7 @@ just get the failure.
 | `tests/test_idp.py` | standalone mock-IdP test (stdlib + optional `cryptography`), hits the live IdP on :20443 |
 | `mock-idp/` | mock OIDC IdP: `POST /token` (client_credentials, what the nodes call), `POST /mint` (test backdoor for client tokens), `GET /.well-known/openid-configuration` |
 | `certs/` | `HEPCDN Test CA` + per-service self-signed certs (SAN: service name + localhost), `ca-bundle.pem` and `ca-bundle-dir/` (hashed) — generated, not committed |
-| `config/node{1..4}.json` | per-node `config.json`: seed peers, `openidc_iss=https://idp:8443/`, IdP public key, client credentials, health id — generated, not committed |
+| `config/node-{eu,us}-{1,2}.json` | per-node `config.json`: seed peers, `openidc_iss=https://idp:8443/`, IdP public key, client credentials, health id — generated, not committed |
 
 ## Trust model
 
@@ -127,7 +127,8 @@ curl --cacert certs/ca-bundle.pem -d "scope=openid offline_access storage.read:/
      https://localhost:20443/mint                                   # -> raw JWT
 ```
 
-Per node (port 2008N): `/webdav/...` (WebDAV, COPY = TPC), `/webdav_health`,
+Per node (eu-1→20081, eu-2→20082, us-1→20083, us-2→20084): `/webdav/...`
+(WebDAV, COPY = TPC), `/webdav_health`,
 `/gossip` (needs `hepcdn.access` scope), `/redirect/<path>` (federation redirect).
 
 ## Environment pitfalls (observed)
@@ -166,7 +167,7 @@ Per node (port 2008N): `/webdav/...` (WebDAV, COPY = TPC), `/webdav_health`,
 - Image tags are `hepcdn-test-nginx-webdav` / `hepcdn-test-idp` so this stack
   never collides with other nginx-webdav images on the host.
 - One runtime per cluster: container names are fixed (`hepcdn-idp`,
-  `hepcdn-node1..4`) and the runtimes do not share containers or
+  `hepcdn-node-eu-1..4`) and the runtimes do not share containers or
   volumes, so tear the stack down with the runtime that started it
   before switching `CONTAINER_RUNTIME` (a docker-started cluster is
   invisible to podman/nerdctl compose, and vice versa).

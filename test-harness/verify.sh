@@ -3,7 +3,7 @@
 #   1. all four nodes healthy
 #   2. mock IdP mints WLCG tokens
 #   3. gossip forms a 4-node cluster (every node sees 4/4 alive peers)
-#   4. WebDAV PUT/GET on node1 + TPC third-party copy node1 -> node2 + GET
+#   4. WebDAV PUT/GET on node-eu-1 + TPC third-party copy node-eu-1 -> node-eu-2 + GET
 #   5. host port forwarding: the published ports (20443, 20081-20084)
 #      answer TLS handshakes from the host
 #
@@ -41,8 +41,11 @@ case "$RUNTIME" in
 esac
 command -v "$RUNTIME" >/dev/null || fail "$RUNTIME not found in PATH"
 
+# CLI node index (1..4, used by hepcdn_http.py and the loops below) -> cluster name.
+declare -a NODES=(_ node-eu-1 node-eu-2 node-us-1 node-us-2)
+
 # The stack must already be up: verify checks, it does not build. Without
-# this probe a missing cluster surfaces as a confusing "node1 not healthy"
+# this probe a missing cluster surfaces as a confusing "node-eu-1 not healthy"
 # (docker exec fails with "no such container", which looks like a health
 # problem instead of "the stack was torn down").
 if ! $RUNTIME exec hepcdn-idp true >/dev/null 2>&1; then
@@ -63,7 +66,8 @@ probe_host_ports() {
 import socket, ssl
 ctx = ssl.create_default_context(cafile="certs/ca-bundle.pem")
 bad = []
-for name, port in [("idp", 20443)] + [(f"node{i}", 20080 + i) for i in range(1, 5)]:
+for name, port in [("idp", 20443), ("node-eu-1", 20081), ("node-eu-2", 20082),
+                   ("node-us-1", 20083), ("node-us-2", 20084)]:
     try:
         with socket.create_connection(("localhost", port), timeout=3) as s:
             ctx.wrap_socket(s, server_hostname="localhost").close()
@@ -151,13 +155,13 @@ runpy() {
   return $rc
 }
 
-SRC1="https://node1:8080"   # in-cluster name, resolvable from node2 (TPC source)
+SRC1="https://node-eu-1:8080"   # in-cluster name, resolvable from node-eu-2 (TPC source)
 
 echo "==> 1/5 node health"
 for i in 1 2 3 4; do
-  body=$(runpy health $i) || fail "node$i not healthy (see: $RUNTIME compose logs node$i) - $body"
-  [[ "$body" == OK\ * ]] || fail "node$i unexpected health body: $body"
-  echo "  node$i: $body"
+  body=$(runpy health $i) || fail "${NODES[$i]} not healthy (see: $RUNTIME compose logs ${NODES[$i]}) - $body"
+  [[ "$body" == OK\ * ]] || fail "${NODES[$i]} unexpected health body: $body"
+  echo "  ${NODES[$i]}: $body"
 done
 
 echo "==> 2/5 minting tokens from the mock IdP"
@@ -179,30 +183,30 @@ for attempt in $(seq 1 30); do
 done
 [[ $ok -eq 4 ]] || { $RUNTIME compose logs --tail=50; fail "cluster did not form within 60s"; }
 
-echo "  peer view reported by node1:"
+echo "  peer view reported by node-eu-1:"
 runpy gossip-view 1 hepcdn | sed 's/^/    /'
 
 echo "==> 4/5 WebDAV + TPC"
 FNAME="hello-$$-$RANDOM.txt"   # fresh name per run: PUT is always 201-created
 put=$(runpy put 1 /webdav/$FNAME rw "Hello, HEPCDN test cluster!" | head -1)
-[[ "$put" == "201" ]] || fail "PUT to node1 returned $put"
-echo "  PUT  node1 /webdav/$FNAME -> 201 created"
+[[ "$put" == "201" ]] || fail "PUT to node-eu-1 returned $put"
+echo "  PUT  node-eu-1 /webdav/$FNAME -> 201 created"
 
 got=$(runpy get 1 /webdav/$FNAME rw)
-[[ "$got" == "Hello, HEPCDN test cluster!" ]] || fail "GET from node1 returned: $got"
-echo "  GET  node1 /webdav/$FNAME -> OK"
+[[ "$got" == "Hello, HEPCDN test cluster!" ]] || fail "GET from node-eu-1 returned: $got"
+echo "  GET  node-eu-1 /webdav/$FNAME -> OK"
 
 copy=$(runpy copy 2 /webdav/$FNAME rw "$SRC1/webdav/$FNAME" rw | head -1)
 [[ "$copy" == "202" ]] || fail "TPC COPY returned $copy"
-echo "  COPY node1 -> node2 (TPC) -> 202 accepted"
+echo "  COPY node-eu-1 -> node-eu-2 (TPC) -> 202 accepted"
 
 got2=$(runpy get 2 /webdav/$FNAME rw)
-[[ "$got2" == "Hello, HEPCDN test cluster!" ]] || fail "GET from node2 returned: $got2"
-echo "  GET  node2 /webdav/$FNAME -> OK"
+[[ "$got2" == "Hello, HEPCDN test cluster!" ]] || fail "GET from node-eu-2 returned: $got2"
+echo "  GET  node-eu-2 /webdav/$FNAME -> OK"
 
 echo "==> 5/5 host port forwarding (published ports from the host)"
 if check_host_ports; then
-  echo "  idp 20443 + node1..4 20081-20084 all reachable from the host"
+  echo "  idp 20443 + node-eu-1..node-us-2 20081-20084 all reachable from the host"
 else
   port_forwarding_hint
   fail "host port forwarding failed: published ports unreachable from the host"

@@ -1,7 +1,7 @@
 # Self-contained HEPCDN test deployment
 #
 #   idp   - mock OIDC identity provider (WLCG JWT profile, RS256)
-#   node1 - node4 - hepcdn/nginx-webdav storage gateways
+#   node-eu-1 - node-us-2 - hepcdn/nginx-webdav storage gateways
 #
 # The nodes are built from the nginx/ directory of this very repository
 # (build context ../nginx), so the stack always matches the checkout.
@@ -58,76 +58,76 @@ services:
       - "20443:8443"
     restart: unless-stopped
 
-  node1:
+  node-eu-1:
     <<: *node
-    container_name: hepcdn-node1
+    container_name: hepcdn-node-eu-1
     environment:
       <<: *node-env
-      SERVER_NAME: node1
-      SERVER_ADDRESS: https://node1:8080/
+      SERVER_NAME: node-eu-1
+      SERVER_ADDRESS: https://node-eu-1:8080/
     volumes:
-      - ./config/node1.json:/etc/nginx/lua/config.json:ro
-      - ./certs/node1/cert.pem:/etc/grid-security/hostcert.pem:ro
-      - ./certs/node1/key.pem:/etc/grid-security/hostkey.pem:ro
+      - ./config/node-eu-1.json:/etc/nginx/lua/config.json:ro
+      - ./certs/node-eu-1/cert.pem:/etc/grid-security/hostcert.pem:ro
+      - ./certs/node-eu-1/key.pem:/etc/grid-security/hostkey.pem:ro
       - ./certs/ca-bundle.pem:/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem:ro
       - ./certs/ca-bundle-dir:/etc/grid-security/certificates:ro
-      - node1-storage:/var/www/webdav
+      - node-eu-1-storage:/var/www/webdav
     ports:
       - "20081:8080"
 
-  node2:
+  node-eu-2:
     <<: *node
-    container_name: hepcdn-node2
+    container_name: hepcdn-node-eu-2
     environment:
       <<: *node-env
-      SERVER_NAME: node2
-      SERVER_ADDRESS: https://node2:8080/
+      SERVER_NAME: node-eu-2
+      SERVER_ADDRESS: https://node-eu-2:8080/
     volumes:
-      - ./config/node2.json:/etc/nginx/lua/config.json:ro
-      - ./certs/node2/cert.pem:/etc/grid-security/hostcert.pem:ro
-      - ./certs/node2/key.pem:/etc/grid-security/hostkey.pem:ro
+      - ./config/node-eu-2.json:/etc/nginx/lua/config.json:ro
+      - ./certs/node-eu-2/cert.pem:/etc/grid-security/hostcert.pem:ro
+      - ./certs/node-eu-2/key.pem:/etc/grid-security/hostkey.pem:ro
       - ./certs/ca-bundle.pem:/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem:ro
       - ./certs/ca-bundle-dir:/etc/grid-security/certificates:ro
-      - node2-storage:/var/www/webdav
+      - node-eu-2-storage:/var/www/webdav
     ports:
       - "20082:8080"
 
-  node3:
+  node-us-1:
     <<: *node
-    container_name: hepcdn-node3
+    container_name: hepcdn-node-us-1
     environment:
       <<: *node-env
-      SERVER_NAME: node3
-      SERVER_ADDRESS: https://node3:8080/
+      SERVER_NAME: node-us-1
+      SERVER_ADDRESS: https://node-us-1:8080/
     volumes:
-      - ./config/node3.json:/etc/nginx/lua/config.json:ro
-      - ./certs/node3/cert.pem:/etc/grid-security/hostcert.pem:ro
-      - ./certs/node3/key.pem:/etc/grid-security/hostkey.pem:ro
+      - ./config/node-us-1.json:/etc/nginx/lua/config.json:ro
+      - ./certs/node-us-1/cert.pem:/etc/grid-security/hostcert.pem:ro
+      - ./certs/node-us-1/key.pem:/etc/grid-security/hostkey.pem:ro
       - ./certs/ca-bundle.pem:/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem:ro
       - ./certs/ca-bundle-dir:/etc/grid-security/certificates:ro
-      - node3-storage:/var/www/webdav
+      - node-us-1-storage:/var/www/webdav
     ports:
       - "20083:8080"
 
-  node4:
+  node-us-2:
     <<: *node
-    container_name: hepcdn-node4
+    container_name: hepcdn-node-us-2
     environment:
       <<: *node-env
-      SERVER_NAME: node4
-      SERVER_ADDRESS: https://node4:8080/
+      SERVER_NAME: node-us-2
+      SERVER_ADDRESS: https://node-us-2:8080/
     volumes:
-      - ./config/node4.json:/etc/nginx/lua/config.json:ro
-      - ./certs/node4/cert.pem:/etc/grid-security/hostcert.pem:ro
-      - ./certs/node4/key.pem:/etc/grid-security/hostkey.pem:ro
+      - ./config/node-us-2.json:/etc/nginx/lua/config.json:ro
+      - ./certs/node-us-2/cert.pem:/etc/grid-security/hostcert.pem:ro
+      - ./certs/node-us-2/key.pem:/etc/grid-security/hostkey.pem:ro
       - ./certs/ca-bundle.pem:/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem:ro
       - ./certs/ca-bundle-dir:/etc/grid-security/certificates:ro
-      - node4-storage:/var/www/webdav
+      - node-us-2-storage:/var/www/webdav
     ports:
       - "20084:8080"
 
 volumes:
-  node1-storage:
-  node2-storage:
-  node3-storage:
-  node4-storage:
+  node-eu-1-storage:
+  node-eu-2-storage:
+  node-us-1-storage:
+  node-us-2-storage:

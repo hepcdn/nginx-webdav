@@ -7,7 +7,7 @@ Two modes:
   IN_CLUSTER=1:   runs inside a container on the compose network (via
     `docker exec hepcdn-idp`, or `podman exec hepcdn-idp` with
     CONTAINER_RUNTIME=podman) and talks to https://idp:8443 and
-    https://node1..4:8080 directly, bypassing the host's docker-proxy.
+    https://node-eu-1|node-eu-2|node-us-1|node-us-2:8080 directly, bypassing the host's docker-proxy.
     The host's docker port publishing intermittently refuses connections
     (ECONNREFUSED windows of minutes), while the container network is
     stable, so verify.sh prefers this mode.
@@ -40,8 +40,12 @@ def idp_host():
     return "idp:8443" if IN_CLUSTER else "localhost:20443"
 
 
+# Node index (used by the CLI: `put 1 ...`, `health 2`, ...) -> cluster name.
+NODE_NAMES = {1: "node-eu-1", 2: "node-eu-2", 3: "node-us-1", 4: "node-us-2"}
+
+
 def node_host(n):
-    return f"node{n}:8080" if IN_CLUSTER else f"localhost:{20080 + n}"
+    return f"{NODE_NAMES[n]}:8080" if IN_CLUSTER else f"localhost:{20080 + n}"
 
 
 def _tok(name):

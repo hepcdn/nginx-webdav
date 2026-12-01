@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-shot setup for the HEPCDN test cluster (this file lives in
 # test-harness/; nodes are built from the repo's nginx/ by compose):
-#   1. generate the test CA + self-signed certs (idp, node1..node4)
+#   1. generate the test CA + self-signed certs (idp, node-eu-1..node-us-2)
 #   2. write per-node config.json (seed peers, issuer, IdP pubkey, client creds)
 #   3. start the stack: <runtime> compose up -d --build
 #   4. verify the published ports (20443, 20081-20084) are reachable
@@ -63,7 +63,8 @@ probe_host_ports() {
 import socket, ssl
 ctx = ssl.create_default_context(cafile="certs/ca-bundle.pem")
 bad = []
-for name, port in [("idp", 20443)] + [(f"node{i}", 20080 + i) for i in range(1, 5)]:
+for name, port in [("idp", 20443), ("node-eu-1", 20081), ("node-eu-2", 20082),
+                   ("node-us-1", 20083), ("node-us-2", 20084)]:
     try:
         with socket.create_connection(("localhost", port), timeout=3) as s:
             ctx.wrap_socket(s, server_hostname="localhost").close()
@@ -146,7 +147,7 @@ else
   echo "==> Generating test CA and self-signed certs"
   regen_certs=true
   rm -rf certs
-  mkdir -p certs/idp certs/node1 certs/node2 certs/node3 certs/node4 certs/ca-bundle-dir
+  mkdir -p certs/idp certs/node-eu-1 certs/node-eu-2 certs/node-us-1 certs/node-us-2 certs/ca-bundle-dir
 
   # CA extensions: modern OpenSSL (e.g. Python 3.13's ssl) rejects CAs without
   # keyUsage keyCertSign, so make this a properly-formed X.509v3 CA.
@@ -157,7 +158,7 @@ else
     -addext "subjectKeyIdentifier=hash" \
     -keyout certs/ca.key -out certs/ca.pem 2>/dev/null
 
-  for n in idp node1 node2 node3 node4; do
+  for n in idp node-eu-1 node-eu-2 node-us-1 node-us-2; do
     openssl req -newkey rsa:2048 -nodes -keyout "certs/$n/key.pem" \
       -subj "/CN=$n" -out "certs/$n/csr.pem" 2>/dev/null
     printf "subjectAltName=DNS:%s,DNS:localhost\n" "$n" > "certs/$n/san.cnf"
@@ -177,17 +178,19 @@ PUBKEY_FILE=$(mktemp)
 openssl pkey -in certs/idp/key.pem -pubout -out "$PUBKEY_FILE"
 
 mkdir -p config
+# CLI node index (1..4) -> cluster name; matches docker-compose.yml service names.
+declare -a NODES=(_ node-eu-1 node-eu-2 node-us-1 node-us-2)
 for i in 1 2 3 4; do
   seeds=""
   for j in 1 2 3 4; do
-    if [[ $i -ne $j ]]; then seeds+="https://node$j:8080/,"; fi
+    if [[ $i -ne $j ]]; then seeds+="https://${NODES[$j]}:8080/,"; fi
   done
   seeds="${seeds%,}"
   HCID=$(( (RANDOM << 15) ^ RANDOM ))
-  python3 - "$i" "$seeds" "$HCID" "$PUBKEY_FILE" <<'EOF'
+  python3 - "${NODES[$i]}" "$seeds" "$HCID" "$PUBKEY_FILE" <<'EOF'
 import json, sys
 
-i, seeds, hcid, pubfile = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+name, seeds, hcid, pubfile = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 config = {
     "seed_peers": seeds,
     "openidc_iss": "https://idp:8443/",
@@ -199,9 +202,9 @@ config = {
     "gossip_fraction": 0.5,
     "health_check_id": hcid,
 }
-with open(f"config/node{i}.json", "w") as f:
+with open(f"config/{name}.json", "w") as f:
     json.dump(config, f, indent=2)
-print(f"    config/node{i}.json (health_check_id={hcid})")
+print(f"    config/{name}.json (health_check_id={hcid})")
 EOF
 done
 rm -f "$PUBKEY_FILE"
@@ -221,5 +224,5 @@ $RUNTIME compose up -d --build
 echo
 $RUNTIME compose ps
 
-echo "==> checking host port forwarding (idp 20443, node1..4 20081-20084)"
+echo "==> checking host port forwarding (idp 20443, node-eu-1..node-us-2 20081-20084)"
 check_host_ports || exit 1
