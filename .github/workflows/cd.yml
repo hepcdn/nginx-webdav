@@ -131,6 +131,12 @@ jobs:
           VERSION=$(echo "${{ github.ref }}" | sed -e 's,.*/\(.*\),\1,')
           [[ "${{ github.ref }}" == "refs/tags/"* ]] && VERSION=$(echo "$VERSION" | sed -e 's/^v//')
           [ "$VERSION" == "main" ] && VERSION=latest
+          # VERSION stays the image TAG (latest / <release-tag>: published
+          # references must not change). The version the server REPORTS about
+          # itself (ENV VERSION -> config.lua -> gossip + User-Agent) gets the
+          # exact commit baked in, so every host in a cluster of `latest`
+          # images is still identifiable by commit. See issue #123.
+          BUILD_VERSION="${VERSION}-$(git rev-parse --short HEAD)"
           IMAGE_ID=$(echo "ghcr.io/${{ github.repository_owner }}/$IMAGE_NAME" | tr '[A-Z]' '[a-z]')
           if [ "${{ steps.base_check.outputs.complete }}" == "true" ] || [ "${{ github.event_name }}" == "push" ] || [ "${{ github.event_name }}" == "release" ]; then
             # The base is a complete manifest list in the registry (already
@@ -140,12 +146,12 @@ jobs:
             # a build check for both platforms.
             if [ "${{ github.event_name }}" == "release" ]; then
               docker buildx build --builder multiarch --platform ${{ env.PLATFORMS }} \
-                -f nginx/nginx.dockerfile --build-arg BASE_TAG="$BASE_TAG" --build-arg VERSION="$VERSION" \
+                -f nginx/nginx.dockerfile --build-arg BASE_TAG="$BASE_TAG" --build-arg VERSION="$BUILD_VERSION" \
                 --label "runnumber=${GITHUB_RUN_ID}" \
                 --provenance=true --push -t "$IMAGE_ID:$VERSION" -t "$IMAGE_ID:latest" ./nginx
             else
               docker buildx build --builder multiarch --platform ${{ env.PLATFORMS }} \
-                -f nginx/nginx.dockerfile --build-arg BASE_TAG="$BASE_TAG" --build-arg VERSION="$VERSION" \
+                -f nginx/nginx.dockerfile --build-arg BASE_TAG="$BASE_TAG" --build-arg VERSION="$BUILD_VERSION" \
                 --label "runnumber=${GITHUB_RUN_ID}" \
                 --tag "$IMAGE_NAME" ./nginx
             fi
@@ -155,7 +161,7 @@ jobs:
             # (thin image: the emulated arm64 build is trivially fast).
             for arch in amd64 arm64; do
               docker buildx build --builder default --platform "linux/$arch" \
-                -f nginx/nginx.dockerfile --build-arg BASE_TAG="$BASE_TAG-$arch" --build-arg VERSION="$VERSION" \
+                -f nginx/nginx.dockerfile --build-arg BASE_TAG="$BASE_TAG-$arch" --build-arg VERSION="$BUILD_VERSION" \
                 --label "runnumber=${GITHUB_RUN_ID}" \
                 --tag "$IMAGE_NAME-$arch" ./nginx
             done
