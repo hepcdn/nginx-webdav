@@ -112,6 +112,71 @@ p {
   line-height: 1.4;
 }
 
+.host-summary {
+  font-size: 1em;
+  color: #666;
+  margin: 0 0 10px;
+}
+
+.host-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: white;
+}
+
+.host-table th,
+.host-table td {
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid #eee;
+  font-size: 14px;
+}
+
+.host-table th {
+  background-color: #f4f4f4;
+  color: #333;
+  font-weight: bold;
+}
+
+.host-name {
+  font-family: "Courier New", monospace;
+}
+
+.badge {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: bold;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.badge-alive {
+  background-color: #d4edda;
+  color: #155724;
+}
+
+.badge-failed {
+  background-color: #f8d7da;
+  color: #721c24;
+}
+
+.badge-unknown {
+  background-color: #e2e3e5;
+  color: #383d41;
+}
+
+.raw-json {
+  margin-top: 15px;
+}
+
+.raw-json summary {
+  cursor: pointer;
+  color: #666;
+  font-size: 14px;
+}
+
 .status {
   margin: 15px 0;
   padding: 10px;
