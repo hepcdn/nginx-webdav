@@ -105,16 +105,17 @@ print("XATTR_OK")
 def test_debug_mode_no_stray_server(setup_server):
     # The test server runs with DEBUG=true (issue #86): the generated
     # site.conf must contain exactly one server block, and there must be no
-    # listener on port 80 inside the container
+    # listener on port 80 inside the container.
     conf = _podman_exec(
         setup_server.container_id, "cat", "/etc/nginx/conf.d/site.conf"
     )
     assert conf.count("server {") == 1, conf
-    assert "lua_code_cache off;" in conf
+    assert "error_log stderr info;" in conf, conf
+    # DEBUG is verbose logging only. Disabling the Lua bytecode cache is a
+    # separate, explicit knob (LUA_CODE_CACHE=off): the cache must stay on
+    # under DEBUG so per-worker Lua state survives across requests.
+    assert "lua_code_cache off;" not in conf, conf
 
-    # With lua_code_cache off, modules are re-required on every request, so
-    # the config must self-load on require; the health endpoint proves the
-    # loaded values are in use (-1 is the pre-config default)
     base = setup_server.hosturl.rsplit("/webdav", 1)[0]
     response = httpx.get(f"{base}/webdav_health")
     assert_status(response, httpx.codes.OK)
@@ -130,6 +131,62 @@ def test_debug_mode_no_stray_server(setup_server):
         if len(parts) >= 4 and parts[3] == "0A":  # 0A = LISTEN
             listening.add(int(parts[1].rsplit(":", 1)[1], 16))
     assert 80 not in listening, f"unexpected listener on port 80: {sorted(listening)}"
+
+
+def test_lua_code_cache_off_knob():
+    # LUA_CODE_CACHE=off is the explicit opt-in for `lua_code_cache off`
+    # (live Lua editing). It must emit the directive on its own — DEBUG
+    # alone does not (asserted by test_debug_mode_no_stray_server on the
+    # main fixture) — and the server must still answer health while the
+    # cache is off: modules re-require per request and config self-loads.
+    import socket
+    import time
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    name = "nginx-unit-test-codecache"
+    run = subprocess.run(
+        [
+            "podman", "run", "-d",
+            "-p", f"{port}:8080",
+            "--tmpfs", "/var/www/webdav:rw,size=10M,mode=1777",
+            "-e", "LUA_CODE_CACHE=off",
+            "--name", name,
+            "nginx-webdav",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stderr
+    container_id = run.stdout.strip()
+    try:
+        conf = ""
+        response = None
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                response = httpx.get(f"http://127.0.0.1:{port}/webdav_health")
+                if response.status_code == 200:
+                    conf = _podman_exec(
+                        container_id, "cat", "/etc/nginx/conf.d/site.conf"
+                    )
+                    break
+            except httpx.TransportError:
+                pass
+            time.sleep(0.5)
+        assert response is not None and response.status_code == 200, (
+            "server never became healthy with LUA_CODE_CACHE=off"
+        )
+        assert "lua_code_cache off;" in conf, conf
+        # DEBUG is unset here: the knob must be independent of the log level
+        assert "error_log stderr warn;" in conf, conf
+    finally:
+        subprocess.run(
+            ["podman", "rm", "-f", container_id], capture_output=True
+        )
 
 
 def test_delete_directory_refused(
