@@ -54,9 +54,11 @@ JSON payload — required top-level keys `version`, `flow-lifecycle`,
 carries only tuple/IDs/counters — never paths, subjects, tokens, or any claim
 content. This is a hard privacy invariant, not a preference.
 
-Numeric `experiment-id`/`activity-id` encodings come from the SciTags registry
-(`data.scitags.org`, JSON). **Note:** this domain did not resolve from the
-developer network during design (see Open question Q2).
+Numeric `experiment-id`/`activity-id` encodings come from the SciTags
+registry (JSON), whose endpoint is the `scitags.registry_url` config key.
+**Placeholder:** the shipped default `https://data.scitags.org` did not
+resolve from the developer network during design and is an explicit dummy —
+the author will correct it before production enablement (D6).
 
 ## Design: pure-Lua emitter
 
@@ -104,30 +106,37 @@ carrying N requests must produce one `start` … (`ongoing`)* … `end`.
 ### Tuple derivation
 
 - Served flows (GET/PUT): `$remote_addr:$remote_port → $server_addr:$server_port`,
-  `protocol: "tcp"` (or `"udp"` for QUIC — see Q4). Available at header-filter
-  and log phases.
-- TPC pull flows: the *outbound* cosocket to the source is the flow. This
-  OpenResty 1.31.8.1 build has **no `tcpsock:getinfo()`** (verified: absent
-  from `resty/core/socket.lua`), but **has `getfd()`** — use
-  `fd` + FFI `getsockname()` for the local endpoint. `usage` counters come
-  from the TPC handler's own byte tally.
-- Direction: `usage.sent`/`received` are from HEPCDN's (the emitting host's)
-  perspective, matching flowd-go's convention (Q5).
+  `protocol: "tcp"`. QUIC (HTTP/3) flows report the UDP 4-tuple with
+  `protocol: "udp"` per the spec; connection-migration effects on tuple
+  identity are accepted and deferred until h3 is in real use (Q3 → D7).
+  Available at header-filter and log phases.
+- TPC pull flows: the *outbound* cosocket to the source is the flow — TPC is
+  HEPCDN's most common use case, so TPC fireflies are v1 scope, not optional
+  (Q6 → D10). This OpenResty 1.31.8.1 build has **no `tcpsock:getinfo()`**
+  (verified: absent from `resty/core/socket.lua`), but **has `getfd()`** — use
+  `fd` + FFI `getsockname()` for the local endpoint (non-blocking assurance in
+  the Performance invariant table). `usage` counters come from the TPC
+  handler's own byte tally.
+- Direction: `usage.sent` means **bytes originating at this server and going
+  to the WAN** (download responses, TPC pushes); `received` means bytes
+  arriving from the WAN (PUT bodies, TPC pulls). (Q5 → D9.)
 
 ### SciTag resolution
 
 - **experiment-id**: config-driven map evaluated in `webdav_access.lua` after
-  `bearer_jwt_verify`, first match wins: by `iss`, then by top-level storage
-  path prefix (`/webdav/cms/...` → CMS).
+  `bearer_jwt_verify`, first match wins: by `iss` first (cryptographically
+  attested by the verified JWT), then by top-level storage path prefix
+  (`/webdav/cms/...` → CMS) for multi-experiment sites under one issuer
+  (Q1 → D5).
 - **activity-id**: endpoint semantics → registry activity name:
   `/webdav_read` GET → `download`; `/webdav_write` PUT → `upload`;
   `/webdav_tpc` → `transfer`.
 - Control-plane noise (`/webdav_health`, `/appconfig`, `/gossip`) and
   `/redirect` (no bytes traverse us) emit nothing.
-- Name → number via the SciTags registry, fetched with the bundled
-  `resty.http` and cached in a shared dict (~24 h TTL). Unknown name →
-  **fail closed for that flow**: no firefly, one error log line; the transfer
-  is never affected.
+- Name → number via the SciTags registry at `scitags.registry_url`, fetched
+  with the bundled `resty.http` and cached in a shared dict (~24 h TTL).
+  Unknown name → **fail closed for that flow**: no firefly, one error log
+  line; the transfer is never affected.
 
 ### Config (opt-in; same convention as `user_mapping`)
 
@@ -149,6 +158,11 @@ files are safe.
   ]
 }
 ```
+
+`send_to_destination` defaults to **true**: HEPCDN hosts are assumed to be
+R&E peering sites, so the firefly copy goes to the data flow's peer exactly as
+XRootD/dCache origins do (Q4 → D8). `registry_url` is an explicit
+**placeholder default** — correct it before enabling in production (Q2 → D6).
 
 ### Failure posture
 
@@ -173,7 +187,7 @@ stalls):
 | Shared-dict `incr`/`decr` refcount | No | C-level atomics. |
 | Shared-dict `get_keys()` for the ongoing scan | **Avoid** | Documented to lock the entire shm region while copying all keys. Worker-local live-flow key set + per-key `get` instead; the shm dict stays a cross-state bus, not a scan target. |
 | `log_by_lua` emission | No | Cosockets are supported in `log_by_lua*` (lua-nginx-module ≥0.9.x; this build is 0.10.32rc7). |
-| `getfd()` + FFI `getsockname()` (TPC tuple) | No | Both are non-blocking syscalls (kernel socket-state lookup). Must run before the cosocket is returned to the pool. |
+| `getfd()` + FFI `getsockname()` (TPC tuple) | No — **assured** | `getsockname(2)` is defined non-blocking: a pure kernel socket-state read (no network I/O, no allocation waits); `getfd()` is a direct FFI call into nginx returning an int. Both must run before the cosocket is returned to the pool; if `getfd()` fails, the emit is skipped per D3 — never retried via a fallback that could wait. (Q6 → D10.) |
 
 Event-rate math makes volume a non-issue even at target concurrency: fireflies
 are **per-flow** events, and production transfers are long-lived — hundreds of
@@ -211,6 +225,10 @@ UDP collector fixture in `tests/` (Python `socketserver` on a free
 8. Resolver guard: `scitags.enabled` with the `resolver` directive removed →
    error log + feature disabled + transfers unaffected.
 
+Tests always inject a registry fixture via `registry_url` (pointed at the
+in-harness collector or a static file server) — never the live registry
+(Q2 → D6).
+
 ## Rollout
 
 Default off → pilot on one test node → confirm flows appear on the ESnet
@@ -235,45 +253,32 @@ Stardust SciTags dashboard (the end-to-end proof, as in DC24) → sites opt in.
   caches (request phases emit to IP literals); `get_keys()` banned
   (whole-shm lock); feature self-disables when no `resolver` directive is in
   effect. See "Performance invariant" section.
+- **2026-12-01 — ACCEPTED (D5, Q1): issuer-first experiment attribution.**
+  `iss` decides first (attested by the verified JWT); top-level path prefix is
+  the fallback for multi-experiment sites under one issuer.
+- **2026-12-01 — ACCEPTED (D6, Q2): `registry_url` is a config knob with an
+  explicit dummy default** (`https://data.scitags.org`, unresolved from the dev
+  network) that the author will fix before production. Tests inject a registry
+  fixture; the live registry is never a test dependency; no vendored prod
+  snapshot (encodings change; stale snapshots silently mis-tag).
+- **2026-12-01 — ACCEPTED (D7, Q3): QUIC fireflies follow the spec** (UDP
+  4-tuple, `protocol: "udp"`). HTTP/3 connection-migration issues are ignored
+  until h3 sees real use.
+- **2026-12-01 — ACCEPTED (D8, Q4): all HEPCDN hosts are R&E peering sites →
+  `send_to_destination` defaults true**, emitting the firefly copy to the data
+  flow's peer like XRootD/dCache origins. (Overrides the collector-only
+  recommendation.)
+- **2026-12-01 — ACCEPTED (D9, Q5): `usage.sent` = bytes originating at this
+  server and going to the WAN**; `received` = bytes arriving from the WAN.
+- **2026-12-01 — ACCEPTED (D10, Q6): TPC fireflies are v1 scope** (TPC is the
+  most common use case). FFI `getsockname()` permitted only with the
+  non-blocking assurance documented above; `getfd()` failure → skip emit
+  (D3), no blocking fallback of any kind.
+- **2026-12-01 — ACCEPTED (D11, Q7): NAT/STUN source-address rewriting is out
+  of scope for v1**; revisit with the flowd-go v2.
 
 ## Open questions
 
-1. **Experiment attribution primacy — `iss` vs path prefix.**
-   *Recommendation:* both, `iss` first (issuer is cryptographically attested
-   by the verified JWT; path prefixes can collide with site directory layout).
-   Path prefix as fallback for sites that mount multiple experiments under one
-   issuer.
-
-2. **Registry availability.** `data.scitags.org` did not resolve from this dev
-   network, and CI runners must not depend on it either (tests must be
-   self-contained). *Recommendation:* runtime fetch + shared-dict cache for
-   production; tests inject a bundled fixture of the registry JSON via
-   config. Do **not** vendor a snapshot for production (encodings change;
-   stale snapshots silently mis-tag traffic).
-
-3. **HTTP/3 (QUIC) flows.** The feature/http3 branch adds `listen quic`. A
-   firefly `flow-id` for QUIC is the UDP 4-tuple with `protocol: "udp"`.
-   *Recommendation:* include from day one (the nginx variables are identical)
-   but flag in docs that QUIC connection migration can break tuple identity;
-   revisit if h3 sees real use.
-
-4. **`send_to_destination` default.** Sending fireflies to the *peer* of every
-   data flow (the "tap en route" model) means UDP to arbitrary client:10514 —
-   for a CDN with public clients this looks like UDP amplification from our
-   servers. *Recommendation:* **default false** in HEPCDN (collector-only),
-   diverging from XRootD/dCache sites; document the divergence.
-
-5. **`usage` counter semantics.** Spec does not pin the reference side.
-   *Recommendation:* HEPCDN-host perspective (download → `sent`), matching
-   flowd-go; verify against a Stardust-ingested capture during the pilot
-   before making it permanent.
-
-6. **TPC local-port fidelity.** `getfd()` + FFI `getsockname()` per Q/tuple —
-   small but real C-FFI surface. *Alternative:* omit TPC fireflies in v1.
-   *Recommendation:* include the FFI path; TPC pulls are the most interesting
-   flows for network analytics, and the pattern (raw FFI, error-return style)
-   is already established by `as_user.c`/`cksumutil`.
-
-7. **NAT'd source addresses.** flowd-go offers STUN rewriting of private src
-   IPs. HEPCDN nodes behind NAT would emit unreachable tuples.
-   *Recommendation:* out of scope v1 (document); revisit with flowd-go v2.
+None — Q1–Q7 were all resolved on 2026-12-01; see decision log D5–D11. The
+one standing action item is fixing the `registry_url` placeholder (D6) before
+production enablement.
