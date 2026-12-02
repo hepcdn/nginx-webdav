@@ -7,6 +7,7 @@ from typing import Iterable, Iterator
 import httpx
 import pytest
 
+from .conftest import _free_port
 from .util import assert_status
 
 logger = logging.getLogger("RequestHandler")
@@ -67,12 +68,13 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="module")
 def peer_server() -> Iterable[str]:
-    server_address = ("", 8081)
+    port = _free_port()
+    server_address = ("", port)
     httpd = HTTPServer(server_address, RequestHandler)
     thread = Thread(target=httpd.serve_forever)
     thread.start()
 
-    yield "http://host.docker.internal:8081"
+    yield f"http://host.docker.internal:{port}"
 
     httpd.shutdown()
     thread.join()

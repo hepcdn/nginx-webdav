@@ -26,14 +26,13 @@ with that peer in the node's view.
 import json
 import os
 import random
-import socketserver
 import subprocess
 import time
 
 import httpx
 import pytest
 
-from tests.conftest import ServerInstance, _remove_container
+from tests.conftest import ServerInstance, _free_port, _preclean_container, _remove_container
 from tests.util import assert_status
 
 CONFIG_FILE = "nginx/lua/config-gossip-init-test.json"
@@ -52,13 +51,7 @@ def gossip_init_server(build_container: None, oidc_mock_idp):
     bind mount of it) is never touched: in DEBUG mode config.lua
     self-loads that path on every request.
     """
-    open_port = 8480
-    for port in range(open_port, open_port + 100):
-        try:
-            socketserver.TCPServer(("", port), None)
-        except IOError:
-            open_port = port
-            break
+    open_port = _free_port()
 
     config = {
         # Closed port: the node's token fetch always fails, so the first
@@ -75,6 +68,7 @@ def gossip_init_server(build_container: None, oidc_mock_idp):
     with open(CONFIG_FILE, "w") as f:
         json.dump(config, f)
 
+    _preclean_container(CONTAINER_NAME)
     podman_cmd = [
         "podman",
         "run",
