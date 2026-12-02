@@ -11,7 +11,8 @@ block the nginx worker event loop — no synchronous file I/O, no blocking DNS,
 no subprocesses inside request handlers. (CPU work on the loop is acceptable
 when it is bounded per yield, e.g. the per-chunk checksum; what is forbidden is
 waiting.) One blocking call on a worker stalls every other transfer sharing
-it, so event-loop blocking in data-path code is treated as a defect in review.
+it, so event-loop blocking in data-path code is treated as a defect in review. Where
+non-blocking collides with any other design consideration, non-blocking wins.
 
 Relevant docs:
 - lua-nginx-module https://github.com/openresty/lua-nginx-module
