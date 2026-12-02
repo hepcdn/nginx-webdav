@@ -243,6 +243,14 @@ WantedBy=default.target</pre></div>
           no-certs try). Update checks hit the registry digest directly — no
           external hash endpoint. <code>systemctl&nbsp;--user&nbsp;stop&nbsp;hepcdn</code> sends nginx a
           graceful QUIT and drains in-flight transfers.</p>
+        <p class="note"><strong>Fleet-scale option:</strong> the same job, maintained as
+          <a href="run.sh"><code>run.sh</code></a> — it follows tagged <em>releases</em>
+          (cleanly kills and restarts the container when a newer tag lands, restarts
+          crashes too) on podman, docker, or apptainer. One line per host installs an
+          hourly self-update + watchdog timer:
+          <code>curl -fsSL https://hepcdn.github.io/nginx-webdav/run.sh | sudo bash -s -- install --server-name $(hostname -f)</code>.
+          Pin a host to a release with <code>HEPCDN_TAG=v0.5.2</code>; settings live in
+          <code>/etc/sysconfig/hepcdn-run</code>.</p>
       </div>
     </div>
 
