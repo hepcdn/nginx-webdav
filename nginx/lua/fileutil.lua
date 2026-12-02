@@ -1,6 +1,12 @@
 local sys_stat = require("posix.sys.stat")
 local config = require("config")
 local cksumutil = require("cksumutil")
+-- Non-blocking file I/O via lua-io-nginx-module (offloaded to nginx's thread
+-- pool; see nginx/openresty-base.dockerfile for the build flags). The file
+-- object's methods yield the current coroutine instead of blocking the
+-- worker event loop (site mandate: hundreds of concurrent transfers at
+-- 100/400 Gb/s — issue #104).
+local ngx_io = require("ngx.io")
 
 local fileutil = {}
 
@@ -120,9 +126,11 @@ function fileutil.sink_to_file(file_path, reader, perfmarkers)
     if directory then
         fileutil.mkdir(directory, true)
     end
-    local file, err = io.open(file_path, "w+b")
+    local file, err = ngx_io.open(file_path, "w")
     if not file then
-        return "failed to open file: " .. err
+        -- ngx.io errors omit the path (unlike io.open); restore it so client
+        -- diagnostics stay as informative as before the #104 port.
+        return "failed to open file: " .. file_path .. ": " .. err
     end
 
     local buffer = nil
@@ -139,9 +147,17 @@ function fileutil.sink_to_file(file_path, reader, perfmarkers)
         end
         local now = ngx.now()
         if buffer then
-            local ok, werr = file:write(buffer)
-            if not ok then
-                err = "failed to write to the file: " .. (werr or "unknown error")
+            -- file:write() returns (bytes_written, err); it is non-blocking
+            -- (the write is offloaded to the thread pool and this coroutine
+            -- yields until it completes).
+            local n, werr = file:write(buffer)
+            if werr then
+                err = "failed to write to the file: " .. werr
+                goto cleanup
+            end
+            if (n or 0) < #buffer then
+                err = string.format("short write to %s: %s of %d bytes",
+                                    file_path, tostring(n), #buffer)
                 goto cleanup
             end
             bytes_written = bytes_written + #buffer
@@ -155,11 +171,12 @@ function fileutil.sink_to_file(file_path, reader, perfmarkers)
     until not buffer
     ::cleanup::
 
-    local suc, exitcode = file:close()
+    -- file:close() returns (ok, err); it flushes any cached write data.
+    local suc, close_err = file:close()
     if not suc then
         -- This is more of an internal error
-        ngx.log(ngx.ERR, "failed to close " .. file_path .. ": " .. exitcode)
-        err = err or ("failed to close file: " .. exitcode)
+        ngx.log(ngx.ERR, "failed to close " .. file_path .. ": " .. close_err)
+        err = err or ("failed to close file: " .. close_err)
     end
 
     if err then

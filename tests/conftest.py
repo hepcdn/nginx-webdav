@@ -367,6 +367,17 @@ def setup_server(build_container: None, oidc_mock_idp: MockIdP):
     with open("nginx/lua/config.json", "w") as f:
         json.dump(config, f)
 
+    # Storage backend: the default tmpfs cannot be used to exercise real
+    # storage behavior (writeback, ENOSPC mid-write, network-filesystem
+    # stalls). Setting STRESS_DATADIR to a directory on a real filesystem
+    # bind-mounts it over the WebDAV root instead.
+    stress_dir = os.environ.get("STRESS_DATADIR")
+    if stress_dir:
+        os.makedirs(stress_dir, exist_ok=True)
+        storage_mount = ["-v", f"{stress_dir}:/var/www/webdav"]
+    else:
+        storage_mount = ["--tmpfs", "/var/www/webdav:rw,size=100M,mode=1777"]
+
     # Start podman container
     podman_cmd = [
         "podman",
@@ -376,8 +387,7 @@ def setup_server(build_container: None, oidc_mock_idp: MockIdP):
         f"{open_port}:8080",
         "-v",
         "./nginx/lua/config.json:/etc/nginx/lua/config.json:ro",
-        "--tmpfs",
-        "/var/www/webdav:rw,size=100M,mode=1777",
+        *storage_mount,
         "-e",
         "DEBUG=true",
         # Set the name of the container so it will fail early if the old
