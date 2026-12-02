@@ -100,6 +100,7 @@ processes → relaunch → wait for containerd) and re-check.
 | `docker-compose.yml` | idp + node-eu-1..node-us-2 (shared image, per-node cert/config/volume) |
 | `setup.sh` | generates everything below, then `<runtime> compose up -d --build` (docker by default; `CONTAINER_RUNTIME=podman`/`nerdctl` for those), then warns if host port forwarding is down |
 | `verify.sh` | end-to-end check (exit 0 = cluster fully functional); steps 1-4 in-cluster via the IdP container, step 5 host port forwarding (hard check) |
+| `scale-test.sh` | on-demand N-node cluster (default 20) under `scale/`: generates its own CA/certs/configs/compose (hub+ring gossip seeds), waits for full convergence, does a cross-cluster TPC copy, and gates total container memory; `./scale-test.sh down` removes it. See "Scale test" below |
 | `lib.sh` | shared host-port-check helpers (sourced by `setup.sh` and `verify.sh`) |
 | `teardown.sh` | full teardown: `compose down -v` (containers/network/volumes) + image removal + generated state (`certs/`, `config/`, `run/`); `--keep-images` keeps the images |
 | `rd-recover.sh` | restarts Rancher Desktop to restore host port forwarding (used by `setup.sh`/`verify.sh` on an RD host only when opted in with `HARNESS_RD_RESTART=1`; kills other VM workloads) |
@@ -108,6 +109,29 @@ processes → relaunch → wait for containerd) and re-check.
 | `mock-idp/` | mock OIDC IdP: `POST /token` (client_credentials, what the nodes call), `POST /mint` (test backdoor for client tokens), `GET /.well-known/openid-configuration` |
 | `certs/` | `HEPCDN Test CA` + per-service self-signed certs (SAN: service name + localhost), `ca-bundle.pem` and `ca-bundle-dir/` (hashed) — generated, not committed |
 | `config/node-{eu,us}-{1,2}.json` | per-node `config.json`: seed peers, `openidc_iss=https://idp:8443/`, IdP public key, client credentials, health id — generated, not committed |
+
+## Scale test
+
+`./scale-test.sh` brings up an **isolated N-node cluster** (`NODE_COUNT`, default 20)
+to exercise gossip and memory behaviour at a size the 4-node harness cannot:
+
+- everything is generated under `scale/` (own CA, per-node certs/configs, a
+  generated `docker-compose.yml`) — the 4-node harness cluster is untouched,
+  and no host ports are published, so both clusters coexist;
+- gossip seeds are **hub + ring** (every node seeds node-1 and its two ring
+  neighbours): connected for any N with O(1) seeds per node, so convergence
+  exercises real epidemic propagation instead of an all-pairs cheat sheet;
+- checks: N/N healthy → N/N alive peers on every node → PUT on node-1 →
+  TPC COPY node-1 → node-N → byte-verified GET on node-N;
+- memory gate: per-node `mem_limit` (`MEM_LIMIT_MIB`, default 256m) plus a
+  total `docker stats` budget (`MEM_BUDGET_MIB`, default 4096) so a Lua/gossip
+  leak fails the run loudly instead of silently growing;
+- the cluster stays up afterwards — `./scale-test.sh down` tears it down.
+
+CI runs it on demand: *Actions → Test harness → Run workflow* (the
+`scale-test` job, `node_count` input). On free `ubuntu-latest` runners a
+20-node run fits comfortably: measured node RSS is ~35 MiB at start-up and
+~60 MiB when seasoned, on any of docker/podman/nerdctl.
 
 ## Trust model
 
