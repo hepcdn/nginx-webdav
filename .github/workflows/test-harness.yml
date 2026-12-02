@@ -1,0 +1,87 @@
+name: Test harness (compose cluster + TPC copy)
+
+# Brings up the self-contained docker-compose test cluster (test-harness/),
+# waits for it to be ready, and TPC-copies data between nodes (node-eu-1 -> node-eu-2
+# -> node-us-1) with byte-level verification. Runs the same script a developer
+# runs locally: test-harness/tpc-copy-test.sh
+#
+# The compose nodes are thin images on the published openresty base (see
+# ci.yml), so a normal run is a quick pull + layer build. Only PRs that
+# change the base itself pay for a from-source OpenResty compile, and only
+# until CD publishes the new content-hashed tag (the step below builds the
+# base locally in that window). Path-filtered accordingly.
+# Use "Run workflow" for on-demand runs.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "nginx/**"
+      - "test-harness/**"
+      - ".github/workflows/test-harness.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "nginx/**"
+      - "test-harness/**"
+      - ".github/workflows/test-harness.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tpc-copy:
+    name: Build cluster, wait for ready, TPC copy
+    runs-on: ubuntu-latest   # Docker + compose plugin, openssl, python3 preinstalled
+    # Worst case: base image compiled from source (OpenResty) for a
+    # base-changing PR whose content-hashed tag CD has not published yet;
+    # ordinary runs finish in minutes.
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build or pull base image
+        # The harness nodes are built with DOCKER (compose), so the base must
+        # be in docker's image store. Same content-hashed tag as ci.yml/cd.yml
+        # (version arg + short hash of the base Dockerfile): pull it when CD
+        # has published it, otherwise build it locally so the harness always
+        # tests this checkout's own base.
+        run: |
+          set -euo pipefail
+          RESTY_VERSION=$(sed -n 's/^ARG RESTY_VERSION="\([^"]*\)".*/\1/p' nginx/openresty-base.dockerfile)
+          [ -n "$RESTY_VERSION" ] || { echo "could not parse RESTY_VERSION from nginx/openresty-base.dockerfile" >&2; exit 1; }
+          BASE_TAG="resty-${RESTY_VERSION}-$(sha256sum nginx/openresty-base.dockerfile | cut -c1-12)"
+          BASE_IMAGE=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[A-Z]' '[a-z]')/nginx-webdav-base:${BASE_TAG}
+          if docker pull "$BASE_IMAGE" >/dev/null 2>&1; then
+            echo "base $BASE_IMAGE published - using it for the node build"
+          else
+            echo "base $BASE_IMAGE not published yet - building it from nginx/openresty-base.dockerfile"
+            docker build -f nginx/openresty-base.dockerfile --tag "$BASE_IMAGE" ./nginx
+          fi
+          # docker compose interpolates ${BASE_TAG} in test-harness/docker-compose.yml
+          echo "BASE_TAG=${BASE_TAG}" >> "$GITHUB_ENV"
+
+      - name: TPC copy test (setup + readiness wait + copy node-eu-1->node-eu-2->node-us-1)
+        run: bash test-harness/tpc-copy-test.sh
+
+      - name: Full e2e verification (health, auth, gossip, WebDAV+TPC, host ports)
+        working-directory: test-harness
+        run: bash verify.sh
+
+      - name: Compose logs (debug aid for failed runs)
+        if: failure()
+        working-directory: test-harness
+        run: docker compose logs --no-color --tail=200
+
+      - name: Tear down cluster
+        if: always()
+        working-directory: test-harness
+        run: docker compose down -v
