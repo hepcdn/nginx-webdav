@@ -1,0 +1,112 @@
+name: Publish yum repository (GitHub Pages)
+
+# Mirrors the RPM release assets published by CD into a yum repository
+# hosted on GitHub Pages (gh-pages branch):
+#
+#   https://hepcdn.github.io/nginx-webdav/rpm/el9/$basearch/
+#
+# The gh-pages branch holds one directory per architecture plus regenerated
+# repodata (createrepo_c); a `dnf config-manager --add-repo` of
+# https://hepcdn.github.io/nginx-webdav/nginx-webdav.repo then just works.
+#
+# NOTE: `workflow_run` always executes the copy of this file from the
+# DEFAULT branch, so it only fires once this workflow is merged to main.
+# `workflow_dispatch` (from any branch that has this file) can backfill a
+# release, e.g. re-running after the first merged release.
+
+on:
+  workflow_run:
+    workflows: ["CD"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to (re-)publish into the repo (e.g. v0.5.3)
+        required: true
+        type: string
+
+# push to gh-pages; read the release assets
+permissions:
+  contents: write
+
+concurrency:
+  group: yum-repo
+  cancel-in-progress: false
+
+jobs:
+  update-repo:
+    name: Add release RPMs to gh-pages repo
+    # Release events only (ignore CD's push/PR/dispatch runs). A failed CD
+    # means the assets may be missing or partial - do not mirror that.
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'release')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout gh-pages
+        uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          fetch-depth: 2
+
+      - name: Install createrepo_c
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y createrepo-c
+
+      - name: Determine release tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "TAG=${{ inputs.tag }}" >> "$GITHUB_ENV"
+          else
+            echo "TAG=${{ github.event.workflow_run.head_branch }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download RPM assets from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" \
+            -p 'nginx-webdav-*.el9.*.rpm' -D dist
+          ls -l dist/
+
+      - name: Update repository tree and regenerate metadata
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rpms=(dist/*.rpm)
+          [ ${#rpms[@]} -gt 0 ] || { echo "no RPM assets on release $TAG" >&2; exit 1; }
+          for f in "${rpms[@]}"; do
+            arch="${f%.rpm}"; arch="${arch##*.el9.}"
+            case "$arch" in x86_64|aarch64) ;; *) echo "unexpected arch in $f" >&2; exit 1 ;; esac
+            mkdir -p "rpm/el9/$arch"
+            # keep at most one copy per NEVRA; re-publishing a release asset
+            # overwrites the same filename
+            cp -f "$f" "rpm/el9/$arch/"
+          done
+          for arch in x86_64 aarch64; do
+            [ -d "rpm/el9/$arch" ] || continue
+            createrepo_c "rpm/el9/$arch"
+          done
+
+      - name: Commit and push gh-pages
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add rpm
+          if git diff --cached --quiet; then
+            echo "no changes (already published)"
+          else
+            git commit -m "rpm: publish ${TAG} to yum repository"
+            git push origin HEAD:gh-pages
+          fi
+
+      # NOTE: old versions accumulate on purpose (a yum repo should keep
+      # prior versions installable). GitHub Pages sites cap at 1 GB; at
+      # ~8 MB per RPM per arch this supports ~60 releases before any pruning
+      # is worth doing. Prune policy: a later step can drop everything that
+      # no release-asset check recognizes, plus `createrepo_c --update`.
