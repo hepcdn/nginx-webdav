@@ -4,3 +4,5 @@ env TZ;
 env SSL_CERT_DIR;
 env VERSION;
 env SERVER_ADDRESS;
+env ANNOUNCE_IPS;
+env ANNOUNCE_ASN;

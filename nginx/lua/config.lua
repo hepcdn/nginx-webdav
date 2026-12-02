@@ -59,11 +59,39 @@ LwIDAQAB
         -- config.json. Tokens must still be valid (signed, unexpired).
         elevated_sub_ids = {},
 
-       -- To be able to confirm that the test server is the same one we spoke
+        -- To be able to confirm that the test server is the same one we spoke
        -- to, have the health check reply this ID. So the test sets the ID and
        -- the service replies with the same number
        health_check_id = -1,
-    }
+
+       -- Signed gossip claims: each node signs its self-assertions (load,
+       -- IPs, ASN, ...) with its TLS host private key and embeds the host
+       -- certificate in the JWS x5c header. Receivers pin the certificate
+       -- chain against announce_ca and bind the certificate identity to the
+       -- peer name, so relaying nodes cannot forge or alter them. Signing is
+       -- disabled automatically when key/cert are not present (e.g. in tests
+       -- or single-node deployments).
+       announce_key = "/etc/grid-security/hostkey.pem",
+       announce_cert = "/etc/grid-security/hostcert.pem",
+       announce_ca = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+       -- "warn" (default): unsigned peers still merge as before (rollout
+       -- mode); "enforce": only entries carrying a valid signed claim merge
+       -- at all. Either way, once a peer has a valid claim stored, unsigned
+       -- hearsay about it is ignored.
+       gossip_enforce_signatures = "warn",
+       -- Lifetime of a signed claim in seconds; claims are re-signed on
+       -- every gossip tick
+       claims_freshness = 180,
+       -- Accepted clock skew (seconds) between peers when checking claim
+       -- iat/exp
+       claims_clock_skew = 60,
+       -- Optional self-assertions (set via env ANNOUNCE_IPS / ANNOUNCE_ASN
+       -- or directly in config.json). `false` is the "unset" sentinel for
+       -- announce_asn: Config.load() only merges keys present in this table,
+       -- so a `nil` default would make the key invisible to pairs().
+       announce_ips = os.getenv("ANNOUNCE_IPS") or "",
+       announce_asn = tonumber(os.getenv("ANNOUNCE_ASN")) or false,
+       }
 }
 
  function Config.load(path)

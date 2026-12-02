@@ -157,6 +157,11 @@ p {
   color: #155724;
 }
 
+.badge-signed {
+  background-color: #cce5ff;
+  color: #004085;
+}
+
 .badge-failed {
   background-color: #f8d7da;
   color: #721c24;

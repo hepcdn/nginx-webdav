@@ -1,6 +1,8 @@
 # Signed gossip self-attestations (cache-poisoning defense)
 
-Status: **DRAFT — under iteration** (no code until settled)
+Status: **v1 implemented on `feature/gossip-claims`** (warn-mode default; see
+decision log D3–D6). Open questions 1, 3, 7 remain open below; v1 ships
+recommendation-conformant behavior for 2, 4, 5, 6.
 
 ## Problem
 
@@ -82,10 +84,36 @@ gossip").
 ## Decision log
 
 - **D1** (2026-12-01, ACCEPTED, user-provided): premise P1 — CMS IAM expected to
-  advertise RFC 8705 binding in 2027; #130's full-trust posture is interim with a
-  date, not permanent.
+  advertise RFC 8705 binding in 2027; #130's full-trust posture is interim with a date,
+  not permanent.
 - **D2** (2026-12-01, PROPOSED): defense operates at the content layer (per-entry
   self-attestation) and is independent of #79's transport layer.
+- **D3** (2026-12-02, IMPLEMENTED): claims are a JWS (RS256) signed with the node's TLS
+  host key, certificate carried in the `x5c` header (full chain, per RFC 7515 §4.1.6)
+  rather than a bare `kid` thumbprint — receivers pin the chain to `announce_ca` and
+  bind the certificate identity (SAN DNS entry or CN) to the peer name the claims are
+  attached to. Thumbprint-based `kid` logging/quarantine tooling remains future work.
+  Self-assertions ride in the payload: `epoch`, `status`, `ver`, plus optional `load1`,
+  `ips`, `asn` (`ANNOUNCE_IPS`/`ANNOUNCE_ASN`); `iss` is the signer's own address,
+  `exp` = `iat` + `claims_freshness` (default 180 s, re-signed every tick).
+- **D4** (2026-12-02, IMPLEMENTED, resolves Q5): `seq`/`epoch` is floored at
+  `floor(now)` — the per-process counter's high-water mark is taken as
+  `max(stored + 1, wall-clock seconds)`, so restarts can never hand peers an epoch
+  below the last seen one. Clock rollback tolerance is bounded by the existing
+  iat/exp skew leeway (±60 s).
+- **D5** (2026-12-02, IMPLEMENTED, rollout per §4 as `gossip_enforce_signatures`):
+  `warn` (default) accepts unsigned rows for peers with **no** signed claim on record;
+  once any valid claim is stored for a peer, third-party rows about that peer are not
+  a merge input at all (signed-once ⇒ signed-from-then-on). `enforce` rejects unsigned
+  third-party rows outright. Local failure observation (`handle_peer_error`) is never
+  gated — each node's own connectivity truth stays authoritative everywhere.
+- **D6** (2026-12-02, IMPLEMENTED): V1 phantom-peer gate without full URL validation —
+  claims for a peer whose URL scheme is not `http`/`https` are refused, and phantom
+  peers can never appear as *signed* entries (they cannot produce a chain-valid cert
+  binding to their name). Full URL shape validation remains #106's scope.
+- **D7** (2026-12-02, IMPLEMENTED): removing a peer (`remove_peer`) clears its
+  `claims:`/`facts:`/`sepoch:`/`siat:` state so a rejoined peer's fresh claims are not
+  blocked by stale high-water marks or stale signed-once gating.
 
 ## Open questions
 

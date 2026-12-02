@@ -237,6 +237,15 @@ class WebDAVApp {
       badge.className = "badge " + this.statusBadgeClass(status);
       badge.textContent = status;
       statusCell.appendChild(badge);
+      if (d.signed) {
+        const signedBadge = document.createElement("span");
+        signedBadge.className = "badge badge-signed";
+        signedBadge.textContent = "signed";
+        signedBadge.title =
+          "Self-assertions verified against this host's TLS certificate" +
+          (d.facts ? "\n" + JSON.stringify(d.facts) : "");
+        statusCell.appendChild(signedBadge);
+      }
       row.appendChild(statusCell);
 
       const versionCell = document.createElement("td");
