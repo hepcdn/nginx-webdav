@@ -41,7 +41,13 @@ def idp_host():
 
 
 # Node index (used by the CLI: `put 1 ...`, `health 2`, ...) -> cluster name.
+# Default is the 4-node cluster of docker-compose.yml. scale-test.sh brings
+# up a generated N-node cluster and selects its names instead:
+#   HEPCDN_NODE_NAMES=node-1,node-2,...   (1-based index = list position)
 NODE_NAMES = {1: "node-eu-1", 2: "node-eu-2", 3: "node-us-1", 4: "node-us-2"}
+_names = os.environ.get("HEPCDN_NODE_NAMES")
+if _names:
+    NODE_NAMES = {i: n for i, n in enumerate(_names.split(","), 1) if n}
 
 
 def node_host(n):

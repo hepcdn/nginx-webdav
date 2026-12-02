@@ -14,6 +14,11 @@ name: Test harness (compose cluster + TPC copy)
 
 on:
   workflow_dispatch:
+    inputs:
+      node_count:
+        description: "N for the scale test (scale-test job only)"
+        required: false
+        default: "20"
   pull_request:
     paths:
       - "nginx/**"
@@ -85,3 +90,37 @@ jobs:
         if: always()
         working-directory: test-harness
         run: docker compose down -v
+
+  # On-demand N-node scale test (default 20): scale-test.sh generates an
+  # isolated cluster under test-harness/scale/ (own CA, hub+ring gossip
+  # seeds), brings it up, waits for full convergence, does one cross-cluster
+  # TPC copy, and fails on total container memory over MEM_BUDGET_MIB.
+  # workflow_dispatch only: it is a capacity/convergence check, not a
+  # per-PR gate. Free runners suffice - nodes are ~35-60 MiB each at rest.
+  scale-test:
+    name: Scale test (${{ inputs.node_count }}-node cluster)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NODE_COUNT: ${{ inputs.node_count }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Scale test (generate + build + up + converge + TPC + memory gate)
+        # scale-test.sh resolves the base image itself (pull the published
+        # content-hashed base, else compile it) - same convention as ci.yml.
+        run: bash test-harness/scale-test.sh
+
+      - name: Compose logs (debug aid for failed runs)
+        if: failure()
+        working-directory: test-harness/scale
+        run: docker compose -p hepcdn-scale logs --no-color --tail=100
+
+      - name: Tear down scale cluster
+        if: always()
+        working-directory: test-harness
+        run: bash scale-test.sh down
