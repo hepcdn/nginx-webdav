@@ -10,8 +10,9 @@ the sysadmins who actually run it.
 Every HEPCDN server today runs identical software with identical behavior:
 the same WebDAV handlers, the same gossip mesh, the same dashboard. There is
 no concept of a server *type* anywhere in the codebase — `config.lua` has no
-role key, gossip carries only peer URLs, and nothing can treat one server
-differently from another.
+role key, gossip carries no role (its per-node record is
+URL/epoch/status/timestamp/version/failures — `gossip.lua:8-13`), and nothing
+can treat one server differently from another.
 
 We know the fleet will not stay homogeneous. The servers we build today are
 **origins** — durable storage where files can be placed and read back later
@@ -61,7 +62,10 @@ Target topology (driver of this whole design):
   origin data to serve
   users closer/faster (`cache` — data plane, but revocable and
   reconstructible, never authoritative). No single node may do both
-  thinking and storing — that is exactly what rule 2 forbids.
+  thinking and storing — that is exactly what rule 2 forbids. (The one
+  sanctioned exception: the degenerate single-server facility, where DNS
+  makes the lone origin the facility endpoint — see Decision log
+  2026-11-30; rule 2 constrains facilities with more than one node.)
 
 Consequences worth stating explicitly:
 
@@ -122,6 +126,12 @@ facility's redirectors are what know which origin serves a file.
 path. Whether clients may *start* at an origin address directly remains
 open. See Open questions.)
 
+"Origins are the exclusive readers/writers" means exclusive readers and
+writers of the backend filesystem's **data bytes**. A redirector querying
+the facility filesystem's *metadata service* for "where is X?" is
+control-plane consultation, not storage access — the two statements are
+compatible.
+
 **Where the answer comes from.** In placement filesystems (dCache-style:
 a file lives as RAID6 on one pool host), the file→host fact is held by
 the facility filesystem itself (its name/metadata service), not by any
@@ -133,9 +143,23 @@ redirector relays it).
 
 For now those answers are served from **per-instance lookup caches**
 with separate found/not-found entries — not-found entries expiring sooner
-— rather than a live FS query per request. A future revision replaces
-independent caches with shared facility state (message-bus candidate)
-keeping every origin/redirector's cache current together.
+— rather than a live FS query per request.
+
+**Read-after-write must be stated, not assumed (review 2026-12-01):**
+FTS stats/checksums the destination through the same endpoint after a
+transfer; with N instances and no shared invalidation, a not-found entry
+cached on instance A before a write can make a successful transfer look
+failed when the post-write stat lands on A. Amendment (D6, log): a
+successful write or TPC that a redirector itself redirects **invalidates
+that path's negative entry** on the instance that saw the completion, and
+negative entries are not consulted for post-write verification traffic the
+redirector can identify as such (stat/checksum following its own
+redirect). Cross-instance invalidation remains a known gap until the
+shared-state revision; the semantics above are the contract.
+
+A future revision replaces independent caches with shared facility state
+(message-bus candidate) keeping every origin/redirector's cache current
+together.
 
 ## Role: `origin`
 
@@ -201,7 +225,8 @@ of a long-lived well-known origin — what `seed_peers` already points at),
 
 My lean: the two redirector roles land with their first implementing
 PRs; the mechanism (config + validation + advertising) can ship first —
-it already knows all three legal values.
+it already knows all four legal values (`origin`, `xfer-redir`,
+`streaming-redir`, `regional-redir`).
 
 ## Mechanics to decide (once roles are settled)
 
@@ -216,13 +241,23 @@ it already knows all three legal values.
   **keep** the dashboard (Q14), drop redirect-to-peers logic, and
   repoint gossip upward (Q7); the redirectors serve no `/webdav`
   storage at all). The full table is Q17.
-- **Trust:** role claims are self-asserted for now (Q18) — what stops a
-  rogue peer claiming `redirector`? This becomes a *real* question the
-  moment the data location service exists: whoever it steers a client to
-  is whoever the client sends its credentials and bytes to. Origin state
-  reporting (contents/health claims) and the redirector's answers both
-  become client-steering attack surfaces. Deferred by decision, not
-  designed out.
+- **Trust (amended by review 2026-12-01; see Decision log D-Trust):**
+  "self-asserted" does not survive contact with today's gossip code —
+  `Gossip.handle_message` applies *any* entry to *any* node name
+  (`gossip.lua:160-169`) and `update_peerdata` accepts future timestamps
+  (`gossip.lua:101-123`), so any `hepcdn.access` holder could set another
+  node's role/AS/affinity and pin it. Minimum requirements accepted, in
+  the mechanism PR: routing facts (`role`, AS, affinity, facility FQDN)
+  are accepted **only from the node they describe** (own direct exchange
+  or its `/healthz` — never third-party claims), and incoming timestamps
+  are clamped to *now + small skew*. Full authenticity (per-entry signed
+  self-attestations) is designed in
+  `docs/design/gossip-signed-self-attestations.md`, tracked as #130;
+  token-bound variants wait on CMS IAM advertising
+  `tls_client_certificate_bound_access_tokens` (expected 2027). This is
+  a *real* question the moment the data location service exists: whoever
+  it steers a client to is whoever the client sends its credentials and
+  bytes to.
 
 ## Decision log
 
@@ -234,9 +269,13 @@ it already knows all three legal values.
   absent ⇒ `role` string ⇒ `origin`).
 - **2026-11-30 — Fleet splits on the data/control-plane axis. ACCEPTED
   (user-stated vision).** Origins = exclusive readers/writers of backend
-  filesystems; all other roles = intelligence that selects an origin for a
+  filesystems *(of data bytes — redirector consultation of the FS
+  metadata service is control-plane, see "Facility endpoints")*; all
+  other roles = intelligence that selects an origin for a
   client. Consequences: no separate ingress role, no caching-hub role,
   gossip/redirect/dashboard functions in today's origin are transitional.
+  *(Amended by Q14 the same day: the **dashboard is not transitional** —
+  origins keep it. Transitional = flat gossip mesh + redirect-to-peers.)*
 - **2026-11-30 — Storage role named `origin`, not `leaf`. ACCEPTED
   (user).** Aligns with the HEP computing term of art; a draft round had
   rejected "origin" believing it implied a separate ingress node — the
@@ -264,10 +303,19 @@ it already knows all three legal values.
   same-AS can't serve. (How a client's AS is learned — inferred from source
   IP vs self-reported — and how a node's advertised AS is validated: open.)
 - **2026-11-30 — Selection is in-path and plain-HTTP transparent (Q6).
-  ACCEPTED.** Users hit the facility user endpoint with unmodified HTTP
-  clients; the selection answer is a standard HTTP redirect any client
-  follows. No HEPCDN client library is required — which means the
-  intelligence sits on the hot read path and needs nginx-class throughput.
+  ACCEPTED, verification condition attached (review 2026-12-01).** Users
+  hit the facility user endpoint with unmodified HTTP clients; the
+  selection answer is a standard HTTP redirect any client follows. No
+  HEPCDN client library is required — which means the intelligence sits
+  on the hot read path and needs nginx-class throughput. **Condition:**
+  the redirect dependency is unverified against the actual client
+  population — libcurl ≥7.58 and Python requests drop custom
+  `Authorization` headers on cross-host redirects (XRootD's HTTP-TPC
+  active party included), and Davix/gfal2/FTS behaviour on 307 for
+  GET/PUT/COPY is untested. Until the client matrix passes (test task in
+  Open questions), Q17a/Q17b are accepted *on paper*; fallbacks (one-time
+  capability URLs in the redirect target, as dCache does for pools) exist
+  and must be kept on the table.
 - **2026-11-30 — Facility model (Q8, consolidated). ACCEPTED; supersedes
   the same-day "one shared filesystem" and "regular filesystems"
   phrasings.** Each facility has **one large distributed filesystem**, and
@@ -287,7 +335,16 @@ it already knows all three legal values.
   closed at startup.
 - **2026-11-30 — Role claims self-asserted for now (Q18). ACCEPTED with
   expiry.** Revisit before the control plane can grant anything by role;
-  signed assertions (cf. cert-bound gossip, PR #79) are the known upgrade.
+  signed assertions (cf. cert-bound gossip, PR #79 — closed, work
+  re-tracked as **#130**, and not indefinitely blocked: CMS IAM is
+  expected to advertise `tls_client_certificate_bound_access_tokens` in
+  2027) are the known upgrade. **Amended 2026-12-01 (review, D-Trust):**
+  bare self-assertion was exploitable — the gossip merge applies entries
+  to arbitrary node names and honours future timestamps, so *assertion
+  ownership* is added to this decision: routing facts only from the
+  subject node, incoming timestamps clamped to now+skew, stale-entry
+  policy per O4. Signing (#130) upgrades authenticity, not who may
+  claim.
 - **2026-11-30 — One repo: the intelligence lives in this codebase,
   role-gated (Q19). ACCEPTED.** One image; role decides which locations
   answer.
@@ -366,22 +423,37 @@ it already knows all three legal values.
   redirect-chase. Literal wire string settled as `global-redir`,
   **renamed same day to `regional-redir`** (see below).
 - **2026-11-30 — State channel = gossip; credentials are the trust
-  boundary (Q7). ACCEPTED.** Node state reaches redirectors via gossip,
-  repointed from a flat peer mesh toward the control plane rather than
-  replaced by a new protocol. Any server with the proper authentication
-  credentials is trusted — self-asserted state, consistent with Q18.
-  `gossip.lua` evolves rather than dies.
+  boundary (Q7). ACCEPTED; mechanism precondition added 2026-12-01
+  (review).** Node state reaches redirectors via gossip, repointed from a
+  flat peer mesh toward the control plane rather than replaced by a new
+  protocol. Any server with the proper authentication credentials is
+  trusted — self-asserted state, consistent with Q18 (as amended by
+  D-Trust). **Review correction:** "gossip.lua evolves rather than dies"
+  overstated today's protocol — repointing is *impossible* without a
+  protocol change: every `/gossip` POST is answered with the responder's
+  full view (`gossip_content.lua:14`) and every unseen name becomes a
+  peer (`gossip.lua:115-119`), so an origin seeded only with redirectors
+  re-forms the flat mesh within one round. Q7 therefore **requires**
+  directional exchange (redirectors do not echo origin entries back, or
+  exchanges carry a scope hint) as part of the mechanism work, not as an
+  emergent property.
 - **2026-11-30 — Client geography: guess from the public IP (Q20).
   ACCEPTED.** Server-side inference from the source address; no
   validation machinery, because a lying or roaming client only harms
   itself (a worse redirect). Node advertised AS remains self-asserted.
 - **2026-11-30 — Placement lookups: per-instance caches with split TTLs
-  (Q21). ACCEPTED.** Redirectors/origins cache found/not-found lookups
-  as separate entries; not-found entries expire sooner (shorter negative
-  TTL). A future HEPCDN revision replaces independent learning with
-  shared state (message-bus candidate) that updates the caches of every
-  origin/redirector in a facility together — same future as Q23's shared
-  store.
+  (Q21). ACCEPTED; amended 2026-12-01 (review, read-after-write).**
+  Redirectors/origins cache found/not-found lookups as separate entries;
+  not-found entries expire sooner (shorter negative TTL). Review finding
+  accepted: per-instance negative caches break FTS read-after-write (see
+  "Facility endpoints" for the contract) — a redirector that redirects a
+  successful write/TPC invalidates the path's negative entry, and
+  post-write verification traffic must not be answered from negative
+  entries. Cross-instance invalidation stays a declared gap until the
+  shared-state revision. A future HEPCDN revision replaces independent
+  learning with shared state (message-bus candidate) that updates the
+  caches of every origin/redirector in a facility together — same future
+  as Q23's shared store.
 - **2026-11-30 — Redirector bypass allowed, no rescue (Q22). ACCEPTED.**
   Origin addresses stay reachable. A client that skips redirectors and
   reaches a host that can't serve the file "can be stupid if they want
@@ -426,12 +498,16 @@ it already knows all three legal values.
   different bets — in-facility caches bet on per-client re-reads (the
   rare 20%-again case); external/PoP caches bet on cross-client
   locality of popular data and egress economics.
-- **2026-11-30 — Wire format ratified (Q16). ACCEPTED.** Nodes
-  advertise `role` in the gossip payload (and `/webdav_health`, which
-  stays additive); absent field ⇒ `origin`. Hosts **may optionally
-  gossip the FQDN of their facility**, letting other redirectors make
-  intelligent locality decisions. Measured values carry observation
-  timestamps (O4).
+- **2026-11-30 — Wire format ratified (Q16). ACCEPTED; health naming
+  corrected 2026-12-01 (review).** Nodes advertise `role` in the gossip
+  payload and in **`/healthz`** (canonical health name — an earlier
+  draft said `/webdav_health`; that path stays the *legacy alias* and
+  keeps its plain `OK <id>` text response, which the test harness
+  (`tests/conftest.py`) parses; the additive JSON payload — role,
+  facility FQDN, O4 timestamps — is served at `/healthz` only). Absent
+  gossip field ⇒ `origin`. Hosts **may optionally gossip the FQDN of
+  their facility**, letting other redirectors make intelligent locality
+  decisions. Measured values carry observation timestamps (O4).
 - **2026-11-30 — Global tier role string: `global-redir` (Q4).
   ACCEPTED, then renamed — see next entry.** The initial closed
   vocabulary is complete: `origin` (implicit default), `xfer-redir`,
@@ -470,10 +546,18 @@ it already knows all three legal values.
   origins — `xfer-redir` load-balances that fleet and absorbs origin
   churn transparently to clients.
 - **2026-11-30 — PUT at `xfer-redir` redirects, never proxies (Q17b).
-  ACCEPTED (user).** A PUT answers with 307/308 to an appropriate
-  origin; no write proxying. Clients that follow write-redirects get
-  placement; others get the 405. Consistent with redirectors never
-  touching bytes.
+  ACCEPTED (user); Expect-handling requirement added 2026-12-01
+  (review).** A PUT answers with 307/308 to an appropriate origin; no
+  write proxying. Clients that follow write-redirects get placement;
+  others get the 307 itself (or 405 where redirect policy forbids).
+  "Never proxies" only holds if the redirector **never accepts the
+  body**: honor `Expect: 100-continue` by answering the redirect
+  *without* issuing `100 Continue` (RFC 7231 §5.1.1 — the client then
+  discards its body). For clients that send `Expect` (Davix — to be
+  confirmed on the client matrix), this preserves bandwidth; for those
+  that don't, the redirector must still 307 promptly and discard/close
+  the arriving body — stating the wasted-WAN-bandwidth cost rather than
+  pretending it away. Consistent with redirectors never touching bytes.
 
 ## Endpoint gating (Q17 — RESOLVED)
 
@@ -496,7 +580,7 @@ proxy vs redirect vs 404 — one image, role-conditional includes (Q19).
 | `/webdav_write` | ✅ PUT (single auth door, Q9) | **3xx** 307/308 → chosen origin; never proxied (Q17b) | ❌ | ❌ |
 | `/webdav_tpc` | ✅ degenerate facilities only | **3xx** → chosen origin; TPC's only public entry point (Q17a) | ❌ | ❌ |
 | `/` dashboard + `/appconfig` | ✅ (Q14: stays) | ✅ **front door of the facility (Q17)** | ❌ | ❌ |
-| `/redirect` (legacy redirect-to-peers) | int → retires as redirectors take over | int primitive | int primitive | int primitive |
+| `/redirect` (legacy redirect-to-peers) | **public today** (`locations.conf:16-19`; `tests/test_cluster.py` consumes it) — becomes internal only in the coordinated change that retires it once redirectors land | int primitive | int primitive | int primitive |
 | `/webdav_default` | ✅ internal catch-all | ❌ | ❌ | ❌ |
 | `/metrics` *(new, O1)* | ✅ | ✅ | ✅ | ✅ |
 | audit + decision records *(not endpoints)* | ✅ | ✅ | ✅ | ✅ |
@@ -512,9 +596,36 @@ proxy vs redirect vs 404 — one image, role-conditional includes (Q19).
 
 ## Open questions
 
-*(None — every Part I question was answered on 2026-11-30; see Decision
-log and the Endpoint gating section. The only remaining open question
-in this document is D3, the v1 launch-blocking set, in Part II.)*
+Not zero (corrected 2026-12-01 after review; the earlier "all resolved"
+claim was ahead of the code):
+
+- **Q25 — `aud` policy.** Origins today ignore token `aud`
+  (`webdav_access.lua:12-17`, #107); the redirect-chase (global tier →
+  facility endpoint) ships client tokens to other organizations' hosts.
+  Proposed baseline: origins accept only their facility endpoint name(s).
+  Blocking for cross-facility streaming (blast-radius analysis in
+  Part II).
+- **Q26 — client redirect matrix.** Davix, gfal2, FTS, and XRootD-TPC
+  behavior on 307 for GET/PUT/COPY + `Expect: 100-continue`, and
+  Authorization-header retention across cross-host redirects, must be
+  verified before Q6/Q17a/Q17b are load-bearing (see Q6 condition).
+- **Q7 remainder — directional gossip exchange** (mechanism work:
+  responders must stop echoing the full view back to origins).
+- **Q5 remainder — advertised-AS validation** (unchanged from original
+  text: open).
+- **Q6 remainder — streaming-redir cache visibility:** how "nearby
+  caches" gets populated (unchanged from original text: deferred).
+
+## Failure modes (added 2026-12-01 after review)
+
+| Situation | Contract |
+|---|---|
+| `xfer-redir` finds no eligible origin | **503 + `Retry-After`** — FTS and gfal2 retry 503; a 404 here would be treated as final and fail a recoverable condition |
+| `streaming-redir` / global tier has no candidate | Same: 503 + `Retry-After`, never 404 |
+| Redeploy with a changed role | Only the node asserts its own role (D-Trust) and timestamps are clamped; the new entry wins on merge, the old one ages out under the redirector's O4 staleness policy — no expiry mechanism is needed beyond that, and third parties cannot pin either version |
+| Two redirector instances disagree | Legal within Q23's stateless-clones window (bounded by cache TTLs); decision records (O2) make it debuggable; the shared-state revision is the eventual fix |
+| Gossip uplink unreachable | Node keeps serving from its last view; `/healthz` degrades to visibly stale (O4), never mute (D5); redirectors steer away on staleness, not on a new failure channel |
+| Origin wedged but still answering `/healthz` | D5 time-boxed subchecks: storage failure shows as `storage: timeout, last-ok <age>`; redirectors must treat stale-storage origins as ineligible before the wedge shows up as client errors |
 
 ---
 
@@ -574,7 +685,9 @@ Already deployable (say it loud in docs):
   conformant with the role design; upgrades have zero behavior delta.
 - `testing-install/` pattern: systemd **user** unit + runner script
   that health-gates itself and relaunches onto new published images — a
-  zero-root test node in one command.
+  zero-root test node in one command. *(Lives on the stacked
+  test-harness PRs, not yet on `main` — not a today-property until those
+  merge.)*
 - No database or middleware anywhere (principle 1).
 
 Liabilities (fix or disclose):
@@ -586,6 +699,13 @@ Liabilities (fix or disclose):
   separated.
 - No metrics endpoint; health exists but says little about
   gossip/readiness state.
+- **D5 violations in current code (review 2026-12-01):** write/TPC data
+  streams run through Lua `io` (`fileutil.lua:118-142`,
+  `webdav_tpc_content.lua:84`), and `/redirect` stats the backend
+  synchronously on the request path (`redirect_content.lua:17`). On a
+  hanging DFS these stall workers — fixing them (off-loop I/O or
+  streaming-proxy paths) is a prerequisite for the redirector roles'
+  nginx-class throughput claim (Q6), not an optimization.
 - No resource ceilings of any kind (principle 6 is aspiration today).
 - Onboarding doc requires a CMS IAM self-service client-registration
   sequence — real friction minutes before first container start.
@@ -611,9 +731,14 @@ Liabilities (fix or disclose):
 - **Blessed upgrade policy** — manual pin vs `testing-install`
   auto-update; document one as the site default.
 - **Security-review one-pager** — what a node can do, what a
-  *compromised* node can do (self-asserted trust, Q7/Q18: a bad node
-  can mislead redirects — blast radius = its facility's reputation),
-  and what it can never do.
+  *compromised* node can do (self-asserted trust, Q7/Q18 as amended by
+  D-Trust: a bad node can mislead redirects — and since origins do not
+  check token `aud` today (`webdav_access.lua:12-17`, tracked by #107),
+  a node that can steer clients to itself also collects *other nodes'*
+  bearer tokens for replay anywhere the audience permits: the blast
+  radius is **not** just its facility's reputation until an `aud` policy
+  exists — origins accepting their facility endpoint name is the
+  proposed baseline, open as Q25), and what it can never do.
 - **Minimal spec + time-to-first-serve target** — documented floor
   (CPU/RAM/disk-net) and an advertised "≤ N minutes to a serving test
   node".
@@ -641,9 +766,16 @@ concurrent transfer, so one stuck syscall is a facility-wide stall.
   when the control plane needs to hear from the node. Every health
   subcheck is time-boxed; a hang degrades health to visibly stale,
   never to mute.
-- **Byte movement stays off Lua**: proxy_pass/sendfile streaming; Lua
-  hooks stay O(1) with no synchronous DFS calls on read/write paths.
-  Audit and decision records are buffered, written off-loop.
+- **Byte movement *must stay* off Lua** (aspiration today, see
+  Liabilities): the target is proxy_pass/sendfile streaming with Lua
+  hooks O(1) and no synchronous DFS calls on read/write paths. Today
+  this is **not true**: writes and TPC stream through Lua
+  `io.open`/`file:write` (`fileutil.lua:118-142`,
+  `webdav_tpc_content.lua:84`), and `/redirect` performs a synchronous
+  `stat()` on the request path (`redirect_content.lua:17`) — all three
+  are in the Liabilities inventory as D5 violations to fix, not
+  properties to preserve. Audit and decision records are buffered,
+  written off-loop.
 - **Interaction with PR #113:** the identity-switched `open()` runs in
   a no-yield C window; a DFS hang *inside that window* freezes the
   worker for all its concurrent requests. The designs must reconcile:
@@ -711,11 +843,11 @@ now.)*
 
 ## Deployability open questions
 
-*(None — D1–D4 all resolved 2026-11-30; D3 ratified with the root /
-multi-UID amendment. **The document has zero open questions; the design
-phase is closed.** See both decision logs for the full trail.)*
+*(Corrected 2026-12-01 after review: the design phase is **not** closed —
+D3's blocking set is proposed but unratified, and Part I's review reopened
+Q25/Q26. Both logs below keep the full trail.)*
 
-- **D3 (clarified)** — When you hand the facility admin (D1) the first
+- **D3 (open — proposed split awaiting ratification)** — When you hand the
   role-aware release in a container, which of the six remaining
   candidates must ship **in that same artifact** for the trial — and
   the production deploy right after it — to succeed? An item is
