@@ -56,13 +56,14 @@ content. This is a hard privacy invariant, not a preference.
 
 Numeric `experiment-id`/`activity-id` encodings come from the SciTags
 registry (JSON), whose endpoint is the `scitags.registry_url` config key —
-default **`https://global.scitags.org`** (user decision D12; ESnet's scitag
-host, which also serves the global UDP-10514 firefly collector). The registry
-document shape is known from the reference flowd's `FLOW_MAP_API`
-(`experiments`: name→ID map; `activities`: keyed by experiment); the exact
-fetch path/scheme is pinned at implementation — the host resolves from the dev
-network (AAAA-only, `scitag-dev.es.net`) but was not HTTP-reachable from it
-(no IPv6 egress), so live fetches are first exercised at the pilot.
+default **`https://www.scitags.org/api.json`** (D13, superseding D12's
+default: it is the only registry document whose shape and path were verifiable;
+`global.scitags.org` remains the default *collector* host and stays a valid
+override). The live document (observed 2026-12-01) is a **list** of
+`{expName, expId, activities:[{activityName, activityId}]}` with lowercase
+experiment names — the flowd `FLOW_MAP_API` map shape is tolerated too;
+the original parser matched neither and failed closed on everything.
+Matching is case-insensitive.
 
 ## Design: pure-Lua emitter
 
@@ -92,20 +93,46 @@ on in v2 by feeding it the same 4-tuples.
 | `scitags` shared dict | new `lua_shared_dict` | cross-state bus: request states register live flows; timer state sends. (Long-lived handles/timers live only in the init_worker state — request-phase code communicates via shared dict only.) |
 
 ### Flow lifecycle and keepalive semantics
+**(revised 2026-12-01 after review — the refcount model below is superseded;
+D14)**
 
-Fireflies describe **flows (sockets), not requests**. One keepalive 4-tuple
-carrying N requests must produce one `start` … (`ongoing`)* … `end`.
+Fireflies describe **flows (connections), not requests**. One keepalive
+connection carrying N requests must produce one `start` … (`ongoing`)* …
+`end`.
 
-- Key = normalized 4-tuple. Refcount in the shared dict with atomic `incr` /
-  `decr`: emit `start` on 0→1, `end` on 1→0.
-- A tuple whose concurrent requests resolve to *different* scitags is
-  ill-defined per the spec: log and skip emission for that tuple (fail-open
-  for the transfer, fail-closed for telemetry).
-- `end` fires from `log_by_lua` of the request that dropped the count to zero,
-  carrying cumulative counters (read: `$body_bytes_sent`; write: body bytes
-  consumed).
+- Key = 4-tuple + nginx connection id (port reuse after close must not merge
+  two connections into one flow). Flow state is worker-local: a connection
+  — and therefore its 4-tuple — belongs to exactly one worker.
+- `start` fires from header-filter on the connection's first fireflied
+  request; per-request byte deltas fold into the shared-dict record at
+  `log_by_lua`. **`log_by_lua` never emits `end`**: request completion is
+  not flow completion, and the old refcount model (emit `end` when the last
+  concurrent request dropped) emitted a start/end *pair per request* on
+  sequential keepalive traffic — 1000 pipelined GETs meant 2000 fireflies.
+- `end` fires from a **one-shot check timer** scheduled by every request
+  (each request schedules a "may I end this flow?" timer for
+  `flow_idle_grace` seconds ahead; the check emits `end` only if nothing
+  has happened since and nothing is in flight, re-arms while a transfer is
+  in flight, and refreshes the record TTL). This is code-cache-safe:
+  `lua_code_cache off` gives each request its own lua_State, so liveness
+  lives in the shared-dict record, never in per-state memory. nginx has no
+  connection-close hook for Lua — idleness is the best observable proxy.
+  The end-time therefore lags the last request by at most the grace;
+  `ongoing` records carry cumulative counters, so no usage is lost.
+- A connection whose requests resolve to *different* scitags is ill-defined
+  per the spec: log and skip emission for that flow (fail-open for the
+  transfer, fail-closed for telemetry).
+- The record TTL is refreshed by the per-request end checks: a transfer
+  longer than the 6 h record TTL keeps its counters (pre-revision, such a
+  record expired mid-flow and the `end` firefly was dropped).
 - `ongoing`: production WLCG flows run for hours and collectors age out stale
   entries, so the worker timer re-emits live flows (default interval 3600 s).
+
+<superseded>Original D2 mechanism: shared-dict refcount keyed by normalized
+4-tuple, atomic `incr`/`decr`, `start` on 0→1 and `end` on 1→0 from
+`log_by_lua`. Superseded because sequential (non-concurrent) keepalive
+requests return the count to 0 after every request, defeating the pairing.
+</superseded>
 
 ### Tuple derivation
 
@@ -132,9 +159,14 @@ carrying N requests must produce one `start` … (`ongoing`)* … `end`.
   attested by the verified JWT), then by top-level storage path prefix
   (`/webdav/cms/...` → CMS) for multi-experiment sites under one issuer
   (Q1 → D5).
-- **activity-id**: endpoint semantics → registry activity name:
-  `/webdav_read` GET → `download`; `/webdav_write` PUT → `upload`;
-  `/webdav_tpc` → `transfer`.
+- **activity-id**: endpoint semantics → registry activity name. The live
+  registry has no `download`/`upload`/`transfer` activities (those names came
+  from an assumption, not the registry); the shipped default maps GET/HEAD/PUT
+  → **`Upload/Download (User)`** (the canonical user-data-movement activity),
+  falling back to the experiment's `default` activity, and only then failing
+  closed. COPY has no default (a server-side copy crosses no WAN link); TPC
+  uses `activity_map` entries as configured. `activity_map` fully overrides
+  the defaults.
 - Control-plane noise (`/webdav_health`, `/appconfig`, `/gossip`) and
   `/redirect` (no bytes traverse us) emit nothing.
 - Name → number via the SciTags registry at `scitags.registry_url`, fetched
@@ -155,7 +187,8 @@ files are safe.
   "send_to_destination": true,
   "prepend_syslog": true,
   "ongoing_interval": 3600,
-  "registry_url": "https://global.scitags.org",
+  "flow_idle_grace": 90,
+  "registry_url": "https://www.scitags.org/api.json",
   "experiment_map": [
     { "iss": "https://cms-auth.cern.ch", "experiment": "cms" },
     { "path_prefix": "/atlas", "experiment": "atlas" }
@@ -165,8 +198,12 @@ files are safe.
 
 `send_to_destination` defaults to **true**: HEPCDN hosts are assumed to be
 R&E peering sites, so the firefly copy goes to the data flow's peer exactly as
-XRootD/dCache origins do (Q4 → D8). `registry_url` defaults to
-`https://global.scitags.org`, the deployment value (D6 as amended by D12).
+XRootD/dCache origins do (Q4 → D8). The destination is the flow's
+**WAN-remote endpoint** — the client for served flows, the upstream source
+for TPC pulls (D15: the first implementation addressed the tuple's `dst-ip`,
+which for uploads/TPC is *this server's own address*, sending the firefly to
+the emitter itself). `registry_url` defaults to
+`https://www.scitags.org/api.json` (D13).
 
 ### Failure posture
 
@@ -321,9 +358,41 @@ Stardust SciTags dashboard (the end-to-end proof, as in DC24) → sites opt in.
   of HEPCDN data flows over IPv6** (user confirmation, 2026-12-01), so nodes
   natively have v6 connectivity. The emit path is unaffected either way
   (cached IDs; fetch failure only blocks fresh lookups, never transfers).
+  *(Default superseded by D13; the host remains a valid override and the
+  IPv6-fidelity note stands — it is what made the IPv6 FFI overflow live-fire,
+  see D16.)*
+- **2026-12-01 — ACCEPTED (D13, review): default `registry_url` is
+  `https://www.scitags.org/api.json`.** The D12 host's registry path could
+  never be pinned (AAAA-only, unreachable from the dev network); api.json is
+  the documented registry document whose live shape is verifiable. The parser
+  must therefore handle the live shape (list of experiments with nested
+  `activityName`/`activityId`, lowercase names) as well as the flowd map
+  shape — the first implementation matched neither and failed closed on every
+  request in production. Registry matching is case-insensitive; the default
+  activity is `Upload/Download (User)` with fallback to the experiment's
+  `default` activity (the live catalog has no `download`/`upload`/`transfer`).
+- **2026-12-01 — ACCEPTED (D14, review): per-CONNECTION flow lifecycle;
+  supersedes D2's refcount mechanism.** D2's *intent* (one start/end pair per
+  connection) stands; its shared-dict refcount achieved it only for
+  concurrent requests — sequential keepalive traffic emitted a start/end pair
+  per request. Liveness lives in the shared-dict record (code-cache-safe);
+  `end` comes from per-request idle-grace check timers (`flow_idle_grace`,
+  default 90 s), which also refresh record TTLs so transfers longer than the
+  6 h TTL keep their counters.
+- **2026-12-01 — ACCEPTED (D15, review): the destination tap addresses the
+  flow's WAN-remote endpoint** (client for served flows, upstream for TPC),
+  never this server's own address. D8 is only met for uploads/TPC once the
+  copy leaves the building; addressing ourselves duplicated D9's information
+  for zero added visibility.
+- **2026-12-01 — ACCEPTED (D16, review): FFI sockaddr buffers must be sized
+  for `sockaddr_in6` (28 B).** The TPC endpoint read allocated a 16 B
+  `sockaddr` but passed `salen = 28`: an IPv6-source TPC made the kernel
+  `getpeername()` scribble 12 bytes past a LuaJIT heap allocation — live-fire
+  on the primary transport given D12's IPv6 reality. Buffer is now
+  `sockaddr_in6`-sized for both `getsockname` and `getpeername`.
 
 ## Open questions
 
-None outstanding. The one implementation-time unknown is the exact registry
-document path/scheme on `global.scitags.org` (D12) — pinned during
-implementation, verified at the pilot.
+None outstanding. The registry document path/scheme that D12 left unpinned was
+pinned by D13 (`https://www.scitags.org/api.json`, live shape verified
+2026-12-01).

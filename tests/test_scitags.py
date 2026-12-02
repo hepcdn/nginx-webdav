@@ -27,6 +27,26 @@ REGISTRY_DOC = {
     },
 }
 
+# Shape of the REAL https://www.scitags.org/api.json (observed 2026-12):
+# experiments is a LIST with nested activities, expName/expId/... fields, and
+# experiments are spelled lowercase. The legacy map shape above is kept for
+# the other tests; this doc pins the live-shape parser (review finding: the
+# original parser matched neither live shape and failed closed on everything).
+REGISTRY_DOC_LIVE = {
+    "version": 4,
+    "modified": "2026-12-01",
+    "experiments": [
+        {"expName": "default", "expId": 1,
+         "activities": [{"activityName": "default", "activityId": 1}]},
+        {"expName": "cms", "expId": 42,
+         "activities": [
+             {"activityName": "default", "activityId": 1},
+             {"activityName": "Upload/Download (User)", "activityId": 77},
+             {"activityName": "perfSONAR", "activityId": 2},
+         ]},
+    ],
+}
+
 REQUIRED_KEYS = {"version", "flow-lifecycle", "flow-id", "context"}
 LIFECYCLE_STATE = {"start", "ongoing", "end"}
 TPC_BODY = b"TPC source payload " * 200  # 3800 bytes
@@ -79,7 +99,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
     registry_body = json.dumps(REGISTRY_DOC).encode()
 
     def do_GET(self):  # noqa: N802
-        if self.path.startswith("/registry"):
+        if self.path.startswith("/registry-live"):
+            body, ctype = json.dumps(REGISTRY_DOC_LIVE).encode(), "application/json"
+        elif self.path.startswith("/registry"):
             body, ctype = self.registry_body, "application/json"
         else:
             body, ctype = TPC_BODY, "application/octet-stream"
@@ -159,6 +181,9 @@ def _base_config(oidc_mock_idp, reg_port, collector_port, overrides=None):
         "send_to_destination": False,
         "prepend_syslog": True,
         "ongoing_interval": 3600,
+        # connection-lifecycle end checks: short enough for tests, real
+        # default is 90s (must exceed the site's keepalive_timeout)
+        "flow_idle_grace": 2,
         "registry_url": f"http://host.docker.internal:{reg_port}/registry",
         "registry_refresh": 12,
         "nameserver": "127.0.0.1:5353",
@@ -363,45 +388,85 @@ def test_tpc_firefly(scitags_env, wlcg_create_header):
     assert ends[-1]["usage"]["received"] == len(TPC_BODY), ends[-1]["usage"]
 
 
-def test_keepalive_refcount_no_leak(scitags_env, wlcg_create_header,
-                                    wlcg_read_header):
-    """D2: each flow episode closes cleanly (every start has a matching end
-    with the identical tuple); sequential keepalive requests never leave a
-    dangling count."""
+def test_keepalive_single_pair(scitags_env, wlcg_create_header,
+                               wlcg_read_header):
+    """D2 regression (review): a keepalive connection making N sequential
+    requests must produce EXACTLY ONE start/end pair for the download flow —
+    the pre-fix refcounted model emitted a start+end pair per request, and
+    the old 'starts ⊆ ends' assertion could not detect that."""
     env = scitags_env
     name = f"keepalive-{uuid.uuid4().hex}.dat"
     r = httpx.put(f"{env['url']}/{name}", content=b"a" * 50,
                   headers=wlcg_create_header, timeout=30)
     assert r.status_code in (201, 204)
-
-    def tup(f):
-        fid = f["flow-id"]
-        return (fid["protocol"], fid["src-ip"], fid["src-port"],
-                fid["dst-ip"], fid["dst-port"])
+    # drain everything emitted so far so the counts below are unambiguous
+    env["collector"].drain()
+    env["watcher"].fireflies = []
 
     with httpx.Client(headers=wlcg_read_header, timeout=30) as client:
-        base = len(env["watcher"].fireflies)
         for _ in range(3):
             assert client.get(f"{env['url']}/{name}").status_code == 200
+    # connection still open (returned to pool on context exit -> closed)
 
-    def three_pairs(items):
-        ends = [f for f in items[base:] if f["flow-lifecycle"]["state"] == "end"
-                and f["context"]["activity-id"] == 1]
-        return len(ends) >= 3
+    watcher = env["watcher"]
 
-    env["watcher"].poll(timeout=20, until=three_pairs)
-    recent = env["watcher"].fireflies[base:]
-    starts = {(f["flow-id"]["protocol"], f["flow-id"]["src-ip"],
-               f["flow-id"]["src-port"], f["flow-id"]["dst-ip"],
-               f["flow-id"]["dst-port"])
-              for f in recent if f["flow-lifecycle"]["state"] == "start"}
-    ends = {(f["flow-id"]["protocol"], f["flow-id"]["src-ip"],
-             f["flow-id"]["src-port"], f["flow-id"]["dst-ip"],
-             f["flow-id"]["dst-port"])
-            for f in recent if f["flow-lifecycle"]["state"] == "end"}
-    assert starts, "no download starts on keepalive connection"
-    assert starts.issubset(ends), \
-        f"start without matching end (refcount leak): {starts - ends}"
+    def one_end(items):
+        return len(watcher.select("end", activity=1)) >= 1
+
+    watcher.poll(timeout=15, until=one_end)
+    starts = watcher.select("start", activity=1)
+    ends = watcher.select("end", activity=1)
+    assert len(starts) == 1, (
+        f"3 keepalive requests produced {len(starts)} start fireflies "
+        "(expected exactly one start/end pair per connection)")
+    assert len(ends) == 1, (
+        f"expected exactly 1 end firefly, got {len(ends)}")
+    assert starts[0]["flow-id"] == ends[0]["flow-id"], \
+        "start/end pair must carry the identical tuple"
+    # all three responses counted in the single end
+    assert ends[0]["usage"]["sent"] == 150, ends[0]["usage"]
+
+
+def test_registry_live_shape(scitags_env, wlcg_create_header):
+    """The LIVE www.scitags.org/api.json shape (list of experiments with
+    nested activities, lowercase names, expName/activityName fields) must
+    resolve — with the shipped default activity_map — to its ids. The
+    original parser matched neither shape and every firefly failed closed."""
+    env = scitags_env
+    _swap_scitags(env, {
+        "registry_url": f"http://host.docker.internal:{env['reg_port']}/registry-live",
+        "activity_map": None,  # fall back to the shipped defaults
+        "experiment_map": [{"iss": env["iss"], "experiment": "CMS"}],
+    })
+    try:
+        watcher = env["watcher"]
+        got = False
+        for _ in range(8):  # registry refresh is async after reload
+            name = f"live-shape-{uuid.uuid4().hex}.dat"
+            r = httpx.put(f"{env['url']}/{name}", content=b"L" * 64,
+                          headers=wlcg_create_header, timeout=30)
+            assert r.status_code in (201, 204)
+            watcher.poll(timeout=5, until=lambda items:
+                         watcher.select("start", experiment=42))
+            if watcher.select("start", experiment=42):
+                got = True
+                break
+            time.sleep(1)
+        assert got, ("live-shape registry produced no fireflies (parser "
+                     "regression or default activity_map miss)")
+        ff = watcher.select("start", experiment=42)[-1]
+        assert ff["context"]["activity-id"] == 77, \
+            "GET/PUT default must map to 'Upload/Download (User)' = 77"
+    finally:
+        _swap_scitags(env, {
+            "registry_url": f"http://host.docker.internal:{env['reg_port']}/registry",
+            "activity_map": {"GET": "download", "HEAD": "download",
+                             "PUT": "upload", "COPY": "transfer"},
+            "experiment_map": [
+                {"path_prefix": "atlas", "experiment": "atlas"},
+                {"iss": env["iss"], "experiment": "cms"},
+            ],
+        })
 
 
 def test_registry_unknown_experiment_fails_closed(scitags_env,

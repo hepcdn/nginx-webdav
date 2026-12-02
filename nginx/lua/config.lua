@@ -71,8 +71,15 @@ LwIDAQAB
             prepend_syslog = true,
             -- re-announce long-lived flows at this interval (seconds)
             ongoing_interval = 3600,
-            -- SciTags registry (id encodings). ESnet scitag host, per D12.
-            registry_url = "https://global.scitags.org",
+            -- per-connection flow lifecycle: emit 'end' once a connection
+            -- has no in-flight requests and has been quiet this long
+            -- (seconds; keep it above the site's keepalive_timeout)
+            flow_idle_grace = 90,
+            -- SciTags registry (id encodings). scitags.org's api.json is the
+            -- registry document whose shape was verified (D13); ESnet's
+            -- global.scitags.org hosts the global collector and remains a
+            -- valid override.
+            registry_url = "https://www.scitags.org/api.json",
             registry_cache_ttl = 24,   -- hours
             registry_refresh = 12,     -- hours
             -- nameserver used (async, timer-context only) to resolve the
@@ -87,10 +94,9 @@ LwIDAQAB
             -- { path_prefix = "atlas", experiment = "..." }
             -- endpoint method -> registry activity name
             activity_map = {
-                GET = "download",
-                HEAD = "download",
-                PUT = "upload",
-                COPY = "transfer",
+                GET = "Upload/Download (User)",
+                HEAD = "Upload/Download (User)",
+                PUT = "Upload/Download (User)",
             },
         },
     }

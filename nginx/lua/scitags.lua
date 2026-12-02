@@ -5,7 +5,9 @@
 --   (collector IPs are resolved in worker-timer context only, per D4);
 -- * fireflies are fire-and-forget UDP (pcall'd everywhere; telemetry failure
 --   never affects a data-plane transfer, per D3);
--- * flows are per-4-tuple (keepalive-refcounted), not per-request, per D2.
+-- * flows are per-CONNECTION (D2, revised after review: HTTP keepalive
+--   connections get exactly one start/end pair; the end is emitted once the
+--   connection goes idle), not per-request,
 --
 -- Wire format: SciTags firefly schema v1.0.0
 -- (https://scitags.org/schemas/v1.0.0/firefly.schema.json, as documented in
@@ -29,7 +31,9 @@ local FLOW_TTL = 6 * 3600 -- shared-dict lifetime of a live-flow record
 -- ---------------------------------------------------------------------------
 local state = {
     enabled = nil,        -- nil = not yet checked, false = disabled
-    live = {},            -- key -> last ongoing-emit time (this worker's flows)
+    -- key -> { last = ts of last request, inflight = running requests,
+    --           ongoing = ts of last ongoing-emit } (this worker's flows)
+    live = {},
     warned = {},          -- one-shot error log dedupe
     hostname = nil,
 }
@@ -153,19 +157,46 @@ end
 -- ---------------------------------------------------------------------------
 -- registry (shared dict; fetched in worker-timer context only)
 --
--- Reference shape (flowd FLOW_MAP_API):
---   { "experiments": { "<name>": <id>, ... },
---     "activities":  { "<experiment-name>": { "<activity>": <id>, ... }, ... } }
--- Tolerated alternate shape: arrays of { name=, id= }.
+-- Accepted shapes (all normalized to the first):
+--  * LIVE https://www.scitags.org/api.json (observed 2026-12):
+--      { "experiments": [ { "expName": "cms", "expId": 3,
+--          "activities": [ { "activityName": "Upload/Download (User)",
+--                            "activityId": 20 }, ... ] }, ... ] }
+--  * flowd FLOW_MAP_API:
+--      { "experiments": { "<name>": <id>, ... },
+--        "activities":  { "<experiment-name>": { "<activity>": <id>, ... } } }
+--  * arrays of { name=, id= }.
+-- Keys are stored LOWERCASED (the live registry spells experiments lowercase:
+-- "cms", not "CMS") and lookups lowercase their input.
 -- ---------------------------------------------------------------------------
+local function lower(s)
+    return type(s) == "string" and s:lower() or s
+end
+
+-- one entry -> name, id  (handles name/id, expName/expId, activityName/activityId)
+local function entry_kv(v)
+    if type(v) == "number" then return nil end
+    if type(v) ~= "table" then return nil end
+    local name = v.name or v.expName or v.activityName
+    local id = v.id or v.expId or v.activityId
+    if name == nil or id == nil then return nil end
+    return name, tonumber(id)
+end
+
+-- map { name -> id } | array of entries | nested entry list -> { name -> id }
 local function normalize_map(m)
     local out = {}
     if type(m) ~= "table" then return out end
+    for _, v in ipairs(m) do
+        local name, id = entry_kv(v)
+        if name and id then out[lower(name)] = id end
+    end
     for k, v in pairs(m) do
         if type(v) == "number" then
-            out[k] = v
-        elseif type(v) == "table" and v.name and v.id then
-            out[v.name] = tonumber(v.id)
+            out[lower(k)] = v
+        else
+            local name, id = entry_kv(v)
+            if name and id then out[lower(name)] = id end
         end
     end
     return out
@@ -181,14 +212,14 @@ end
 
 local function experiment_id(reg, name)
     if not reg then return nil end
-    return reg.experiments[name]
+    return reg.experiments[lower(name)]
 end
 
 local function activity_id(reg, exp_name, act_name)
     if not reg then return nil end
-    local per = reg.activities and reg.activities[exp_name]
+    local per = reg.activities and reg.activities[lower(exp_name)]
     if not per then return nil end
-    return per[act_name]
+    return per[lower(act_name)]
 end
 
 -- ---------------------------------------------------------------------------
@@ -294,12 +325,30 @@ function M.refresh_registry(premature)
         log_once("reg_shape", "scitags: registry document has unexpected shape")
         return
     end
+    local experiments = normalize_map(doc.experiments)
     local activities = {}
+    -- legacy shape: top-level activities map keyed by experiment name
     for exp, acts in pairs(doc.activities or {}) do
-        activities[exp] = normalize_map(acts)
+        activities[lower(exp)] = normalize_map(acts)
     end
-    local norm = { experiments = normalize_map(doc.experiments),
-                   activities = activities }
+    -- live shape: activities nested inside each experiment entry
+    for _, e in ipairs(doc.experiments) do
+        if type(e) == "table" and type(e.activities) == "table" then
+            local name = e.expName or e.name
+            if name then
+                local acts = normalize_map(e.activities)
+                local per = activities[lower(name)] or {}
+                for k, v in pairs(acts) do per[k] = v end
+                activities[lower(name)] = per
+            end
+        end
+    end
+    if next(experiments) == nil then
+        log_once("reg_shape", "scitags: registry document contains no usable ",
+                 "experiment ids (unexpected shape?)")
+        return
+    end
+    local norm = { experiments = experiments, activities = activities }
     local keep = (c.registry_cache_ttl or 24) * 3600
     ngx.shared.scitags:set("registry", cjson.encode(norm), keep + 3600)
     state.warned.reg_fetch = nil
@@ -357,7 +406,10 @@ end
 
 -- fireflies are world-readable: tuple + ids + counters ONLY (never paths,
 -- subjects, tokens or claims)
-function M.emit(state_name, tuple, exp_id, act_id, times, usage)
+-- dest_ip: the firefly's "tap en route" target. Callers pass the endpoint
+-- that is NOT this server (the WAN peer); D8 usage.sent/received is only
+-- meaningful when the copy reaches the remote end of the data flow.
+function M.emit(state_name, tuple, exp_id, act_id, times, usage, dest_ip)
     if not M.enabled() then return end
     local c = cfg()
     local payload = firefly_payload(state_name, tuple, exp_id, act_id, times, usage)
@@ -384,13 +436,16 @@ function M.emit(state_name, tuple, exp_id, act_id, times, usage)
                 sent_any = true
             end
         end
-        -- the data flow's peer ("tap en route"), D8: all HEPCDN hosts are R&E
-        -- peering sites. Destination address from the tuple: already an IP.
-        if c.send_to_destination ~= false and afi_of(tuple.dst_ip) then
-            local ok, derr = send_raw(tuple.dst_ip, FIREFLY_PORT_DEFAULT, body)
+        -- the data flow's WAN peer ("tap en route"), D8: all HEPCDN hosts
+        -- are R&E peering sites. dest_ip is the NON-local endpoint of the
+        -- flow (falling back to tuple.dst_ip only if the caller had no
+        -- better idea -- sending to our own address tells us nothing).
+        local dest = dest_ip or tuple.dst_ip
+        if c.send_to_destination ~= false and afi_of(dest) then
+            local ok, derr = send_raw(dest, FIREFLY_PORT_DEFAULT, body)
             if not ok then
                 log_once("send_d", "scitags: firefly send to flow destination ",
-                         tuple.dst_ip, ":", FIREFLY_PORT_DEFAULT, " failed: ", derr)
+                         dest, ":", FIREFLY_PORT_DEFAULT, " failed: ", derr)
             else
                 sent_any = true
             end
@@ -460,14 +515,26 @@ function M.annotate(res)
         end
         local c = cfg()
         local method = ngx.var.request_method
-        local amap = (c and c.activity_map) or
-            { GET = "download", HEAD = "download", PUT = "upload", COPY = "transfer" }
+        -- Live SciTags registry has no "download"/"upload" activities; the
+        -- canonical one for user data movement is "Upload/Download (User)".
+        -- No COPY default: a server-side copy is not a WAN data flow.
+        local amap_cfg = c and c.activity_map
+        if type(amap_cfg) ~= "table" then amap_cfg = nil end  -- JSON null (cjson.null) is "unset"
+        local amap = amap_cfg or
+            { GET = "Upload/Download (User)", HEAD = "Upload/Download (User)",
+              PUT = "Upload/Download (User)" }
         local act_name = amap[method]
         if not act_name then return end -- DELETE/other: no data flow, no firefly
         local exp_name = map_experiment_name(reg, res, storage_relpath())
         if not exp_name then return end
         local exp_id = experiment_id(reg, exp_name)
         local act_id = exp_id and activity_id(reg, exp_name, act_name)
+        if exp_id and not act_id then
+            -- every live experiment carries a "default" activity; use it
+            -- before failing closed (D3) when the mapped name is unknown
+            act_id = activity_id(reg, exp_name, "default")
+            if act_id then act_name = "default" end
+        end
         if not exp_id or not act_id then
             log_once("act:" .. exp_name .. ":" .. act_name,
                      "scitags: experiment/activity '", exp_name, "/", act_name,
@@ -496,20 +563,99 @@ function M.annotate(res)
 end
 
 -- ---------------------------------------------------------------------------
--- flow records + refcounting (D2: per-4-tuple, keepalive-safe)
+-- connection-lifecycle end checks
+--
+-- Request-phase code may run in a lua_State that is NOT the timer state's
+-- (lua_code_cache off in DEBUG mode gives every request its own state), so
+-- per-flow liveness lives in the shared dict record and each request
+-- schedules a one-shot 'may the flow be ended?' check. Nginx has no
+-- connection-close hook for Lua: "quiet for flow_idle_grace with nothing in
+-- flight" is the best observable proxy for one (design D14). Timers created
+-- from log_by_lua* run in the worker regardless of code-cache state.
+-- ---------------------------------------------------------------------------
+local function end_check(key, last_ms)
+    local ok, err = pcall(function()
+        local sd = ngx.shared.scitags
+        local raw = sd:get("flow:" .. key)
+        if type(raw) ~= "string" then
+            state.live[key] = nil
+            return
+        end
+        local rec = cjson.decode(raw)
+        if not rec then
+            sd:delete("flow:" .. key)
+            state.live[key] = nil
+            return
+        end
+        if (rec.inflight or 0) > 0 then
+            -- a transfer is still in flight: keep the record warm against
+            -- the TTL and re-arm the check (this is what keeps transfers
+            -- longer than FLOW_TTL alive)
+            sd:set("flow:" .. key, raw, FLOW_TTL)
+            local c = cfg()
+            local retry = math.min(c.flow_idle_grace or 90, 300) + 1
+            local tok, terr = ngx.timer.at(retry, function(premature)
+                if not premature then end_check(key, rec.last_ms) end
+            end)
+            if not tok then
+                log_once("endcheck", "scitags: end-check re-arm failed: ", terr)
+            end
+            return
+        end
+        if (rec.last_ms or 0) == last_ms then
+            -- no activity since this check was scheduled: the connection is
+            -- done. delete() decides the winner if two checks race.
+            if not sd:delete("flow:" .. key) then return end
+            state.live[key] = nil
+            if rec.tuple and not rec.conflict then
+                M.emit("end", rec.tuple, rec.exp, rec.act,
+                       { start = rec.start, current = now_iso8601(),
+                         ["end"] = now_iso8601() },
+                       { sent = rec.sent, received = rec.received },
+                       rec.dest)
+            end
+        else
+            -- flow saw new activity (that request scheduled its own check);
+            -- just keep the record warm
+            sd:set("flow:" .. key, raw, FLOW_TTL)
+        end
+    end)
+    if not ok then
+        ngx.log(ngx.ERR, "scitags: end_check error: ", err)
+    end
+end
+
+local function schedule_end_check(key, last_ms)
+    local c = cfg()
+    local delay = math.min(c.flow_idle_grace or 90, 3600) + 1
+    local ok, err = ngx.timer.at(delay, function(premature)
+        if not premature then end_check(key, last_ms) end
+    end)
+    if not ok then
+        log_once("endcheck", "scitags: cannot schedule flow end check: ", err)
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- flow records + per-connection lifecycle (D2 revised: one start/end pair
+-- per connection; the shared-dict record lives in this worker -- a 4-tuple
+-- belongs to exactly one connection, and a connection to exactly one worker)
 -- ---------------------------------------------------------------------------
 local function served_flowkey()
     local proto = (ngx.var.server_protocol == "HTTP/3") and "udp" or "tcp"
-    -- "ip:port" halves (IPv6-safe: the parser splits on the LAST colon)
+    -- "ip:port" halves (IPv6-safe: the parser splits on the LAST colon);
+    -- the connection id keeps port-reuse after close from merging two
+    -- connections into one flow
     return table.concat({
         proto,
         ngx.var.remote_addr .. ":" .. ngx.var.remote_port,
         ngx.var.server_addr .. ":" .. ngx.var.server_port,
+        tostring(ngx.var.connection or "0"),
     }, "|")
 end
 
 local function tuple_from_key(key)
-    local proto, a, b = key:match("^(%w+)|([^|]+)|([^|]+)$")
+    local proto, a, b = key:match("^(%w+)|([^|]+)|([^|]+)|")
     if not proto then return nil end
     local sip, sport = a:match("^(.*):(%d+)$")
     local dip, dport = b:match("^(.*):(%d+)$")
@@ -545,51 +691,54 @@ function M.flow_start(kind)
     local ok, err = pcall(function()
         local key = served_flowkey()
         local sd = ngx.shared.scitags
-        local count, err = sd:incr("count:" .. key, 1, 0, FLOW_TTL)
-        if not count then
-            log_once("incr", "scitags: flow refcount incr failed: ", err)
-            return
-        end
         meta.key = key
         meta.registered = true
         meta.delta_sent = 0
         meta.delta_received = 0
-        if count > 1 then
-            -- keepalive re-use of an already-announced flow: check the SciTag
-            -- agrees with the one that announced it (design: conflict = skip)
-            local raw = sd:get("flow:" .. key)
-            if type(raw) == "string" then
-                local rec = cjson.decode(raw)
-                if rec and (rec.exp ~= meta.exp_id or rec.act ~= meta.act_id) then
+        local now_ms = math.floor(ngx.now() * 1000)
+        local raw = sd:get("flow:" .. key)
+        if type(raw) == "string" then
+            local rec = cjson.decode(raw)
+            if rec then
+                -- keepalive/multiplexed re-use of this connection's flow:
+                -- no new start firefly; accumulate, and note SciTag
+                -- disagreement (D2: a conflicted flow gets no end firefly)
+                rec.inflight = (rec.inflight or 1) + 1
+                rec.last_ms = now_ms
+                if rec.exp ~= meta.exp_id or rec.act ~= meta.act_id then
                     rec.conflict = true
-                    sd:set("flow:" .. key, cjson.encode(rec), FLOW_TTL)
                 end
+                sd:set("flow:" .. key, cjson.encode(rec), FLOW_TTL)
+                schedule_end_check(key, now_ms)
+                return
             end
-            return
         end
         local t = tuple_from_key(key)
-        if not t then
-            sd:incr("count:" .. key, -1)
-            return
-        end
+        if not t then return end
         -- src = this server for downloads (bytes out to the WAN, D9)
         if kind == "download" then
             t = { proto = t.proto, afi = t.afi,
                   src_ip = t.dst_ip, src_port = t.dst_port,
                   dst_ip = t.src_ip, dst_port = t.src_port }
         end
+        -- remote (WAN-peer) end of the flow = the tap destination (D8)
+        local dest = (kind == "download") and t.dst_ip or t.src_ip
         local rec = {
             exp = meta.exp_id, act = meta.act_id,
             start = now_iso8601(),
             sent = 0, received = 0,
             kind = kind,
             tuple = t,
+            dest = dest,
+            inflight = 1,
+            last_ms = now_ms,
         }
         sd:set("flow:" .. key, cjson.encode(rec), FLOW_TTL)
-        state.live[key] = 0
+        state.live[key] = { ongoing = ngx.now() }
         M.emit("start", t, meta.exp_id, meta.act_id,
                { start = rec.start, current = rec.start },
-               { sent = 0, received = 0 })
+               { sent = 0, received = 0 }, dest)
+        schedule_end_check(key, now_ms)
     end)
     if not ok then
         ngx.log(ngx.ERR, "scitags: flow_start error: ", err)
@@ -624,12 +773,15 @@ function M.counting_reader(reader, counter_field)
     end
 end
 
--- log_by_lua hook: update per-flow counters, then drop the refcount and emit
--- 'end' when the flow is finished (runs on aborted/errored transfers too)
+-- log_by_lua hook: fold this request's byte deltas into the flow record and
+-- mark the connection idle. The 'end' firefly is NOT emitted here: on a
+-- keepalive connection, request completion is not flow completion -- the
+-- sweeper timer emits end once the connection has been idle (and no request
+-- is in flight), runs on aborted/errored transfers too.
 function M.flow_end()
     if not M.enabled() then return end
     local meta = ngx.ctx.scitags
-    if not meta or not meta.registered then return end
+    if not meta or not meta.registered or not meta.key then return end
     local ok, err = pcall(function()
         local sd = ngx.shared.scitags
         local key = meta.key
@@ -644,25 +796,13 @@ function M.flow_end()
         if rec then
             rec.sent = (rec.sent or 0) + delta_sent
             rec.received = (rec.received or 0) + delta_received
+            rec.inflight = math.max((rec.inflight or 1) - 1, 0)
+            rec.last_ms = math.floor(ngx.now() * 1000)
+            -- re-setting refreshes the TTL (a long transfer must not have
+            -- its record expire mid-flow, review finding on the 6 h TTL)
+            sd:set("flow:" .. key, cjson.encode(rec), FLOW_TTL)
+            schedule_end_check(key, rec.last_ms)
         end
-        local count = sd:incr("count:" .. key, -1, 0)
-        if count and count > 0 then
-            if rec then sd:set("flow:" .. key, cjson.encode(rec), FLOW_TTL) end
-            return
-        end
-        -- flow finished
-        sd:delete("count:" .. key)
-        sd:delete("flow:" .. key)
-        state.live[key] = nil
-        if not rec then return end
-        if rec.conflict then
-            log_once("conflict", "scitags: keepalive flow ", key,
-                     " carried requests with different SciTags; skipping end firefly")
-            return
-        end
-        M.emit("end", rec.tuple, rec.exp, rec.act,
-               { start = rec.start, current = now_iso8601(), ["end"] = now_iso8601() },
-               { sent = rec.sent, received = rec.received })
     end)
     if not ok then
         ngx.log(ngx.ERR, "scitags: flow_end error: ", err)
@@ -703,7 +843,7 @@ local function be16(v)
 end
 
 local function endpoint_from_storage(storage, salen)
-    local fam = storage[0].sa_family
+    local fam = ffi.cast("scitags_sockaddr *", storage)[0].sa_family
     if salen[0] == 16 and fam == AF_INET then
         local sin = ffi.cast("scitags_sockaddr_in *", storage)
         local buf = ffi.new("char[?]", 64)
@@ -722,7 +862,9 @@ local function sock_endpoints(sock)
     if not sock then return nil end
     local ok, fd = pcall(function() return sock:getfd() end)
     if not ok or type(fd) ~= "number" or fd < 0 then return nil end
-    local storage = ffi.new("scitags_sockaddr[1]")
+    -- MUST be sized for sockaddr_in6 (28 B): getpeername() writes salen bytes
+    -- into this buffer, and an IPv6 peer would overflow a 16 B sockaddr by 12.
+    local storage = ffi.new("scitags_sockaddr_in6[1]")
     local salen = ffi.new("int[1]", ffi.sizeof("scitags_sockaddr_in6"))
     if ffi.C.getsockname(fd, storage, salen) ~= 0 then return nil end
     local local_ip, local_port = endpoint_from_storage(storage, salen)
@@ -750,18 +892,25 @@ function M.tpc_flow_start(sock)
         local af = afi_of(ep.local_ip)
         if not af or af ~= afi_of(ep.remote_ip) then return end
         local key = table.concat({ "tcp", ep.local_ip, ep.local_port,
-                                   ep.remote_ip, ep.remote_port }, "|")
+                                   ep.remote_ip, ep.remote_port,
+                                   tostring(ngx.var.connection or "0") }, "|")
         local sd = ngx.shared.scitags
-        local count, ierr = sd:incr("count:" .. key, 1, 0, FLOW_TTL)
-        if not count then
-            log_once("tpc_incr", "scitags: TPC refcount failed: ", ierr)
-            return
-        end
         meta.key = key
         meta.registered = true
         meta.delta_sent = 0
         meta.delta_received = 0
-        if count > 1 then return end
+        local now_ms = math.floor(ngx.now() * 1000)
+        local raw = sd:get("flow:" .. key)
+        if type(raw) == "string" then
+            local rec = cjson.decode(raw)
+            if rec then
+                rec.inflight = (rec.inflight or 1) + 1
+                rec.last_ms = now_ms
+                sd:set("flow:" .. key, cjson.encode(rec), FLOW_TTL)
+                schedule_end_check(key, now_ms)
+                return
+            end
+        end
         -- TPC pull: data originates at the remote source (bytes in)
         local t = {
             proto = "tcp", afi = af,
@@ -774,12 +923,16 @@ function M.tpc_flow_start(sock)
             sent = 0, received = 0,
             kind = "transfer",
             tuple = t,
+            dest = ep.remote_ip, -- the upstream source is the WAN peer (D8)
+            inflight = 1,
+            last_ms = now_ms,
         }
         sd:set("flow:" .. key, cjson.encode(rec), FLOW_TTL)
-        state.live[key] = 0
+        state.live[key] = { ongoing = ngx.now() }
         M.emit("start", t, meta.exp_id, meta.act_id,
                { start = rec.start, current = rec.start },
-               { sent = 0, received = 0 })
+               { sent = 0, received = 0 }, rec.dest)
+        schedule_end_check(key, now_ms)
     end)
     if not ok then
         ngx.log(ngx.ERR, "scitags: tpc_flow_start error: ", err)
@@ -797,18 +950,17 @@ local function emit_ongoing(premature)
     local interval = c.ongoing_interval or 3600
     local now = ngx.now()
     local sd = ngx.shared.scitags
-    for key, last in pairs(state.live) do
+    for key, live in pairs(state.live) do
         local raw = sd:get("flow:" .. key)
         if type(raw) ~= "string" then
-            state.live[key] = nil -- flow ended (possibly on another request)
-        elseif (now - last) >= interval then
+            state.live[key] = nil -- flow ended (check timer cleaned up)
+        elseif (now - (live.ongoing or 0)) >= interval then
+            live.ongoing = now
             local rec = cjson.decode(raw)
             if rec and rec.tuple and not rec.conflict then
                 local times = { start = rec.start, current = now_iso8601() }
-                if M.emit("ongoing", rec.tuple, rec.exp, rec.act, times,
-                          { sent = rec.sent, received = rec.received }) then
-                    state.live[key] = now
-                end
+                M.emit("ongoing", rec.tuple, rec.exp, rec.act, times,
+                       { sent = rec.sent, received = rec.received }, rec.dest)
             end
         end
     end
