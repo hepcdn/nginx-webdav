@@ -101,10 +101,11 @@ def oidc_mock_idp() -> Iterator[MockIdP]:
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
 
+    idp_port = _free_port()
     idp = MockIdP(
         public_key_pem=public_pem.decode("ascii"),
         private_key=private_key,
-        iss="http://host.docker.internal:8090/",
+        iss=f"http://host.docker.internal:{idp_port}/",
         client_credentials={
             "user123": "user123_client_secret",
             "nginx0": "nginx0_secret",
@@ -112,7 +113,7 @@ def oidc_mock_idp() -> Iterator[MockIdP]:
             "nginx2": "nginx2_secret",
         },
     )
-    server_address = ("", 8090)
+    server_address = ("", idp_port)
 
     class _IdPRequestHandler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -278,6 +279,31 @@ def wlcg_elevated_header(oidc_mock_idp: MockIdP) -> dict[str, str]:
     return {"Authorization": f"Bearer {bt}"}
 
 
+def _free_port() -> int:
+    """Ask the kernel for a currently unused host port.
+
+    Tests must not hardcode host ports: this suite runs on shared dev
+    machines and CI images where an arbitrary port may already be taken
+    (which previously surfaced as "Address already in use" fixture
+    errors). The bind-and-release race is negligible here: the port is
+    immediately taken by a podman port mapping or the mock HTTP server.
+    """
+    with socketserver.TCPServer(("", 0), None) as s:
+        return s.server_address[1]
+
+
+def _preclean_container(name: str) -> None:
+    """Best-effort removal of a container by name before a fixture creates
+    its own with a fixed name. A crashed previous session can otherwise
+    leave a Created/Exited container holding the name, failing every
+    subsequent run with a name conflict."""
+    subprocess.run(
+        ["podman", "rm", "--force", name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 @pytest.fixture(scope="session")
 def build_container():
     # Make sure we are in the right place: one up from tests/
@@ -301,6 +327,36 @@ def build_container():
         if not resty_version:
             raise RuntimeError("could not parse RESTY_VERSION from " + base_path)
         base_tag = "resty-%s-%s" % (resty_version, base_hash)
+
+    # Hermetic fallback (mirrors the CI workflows' pull-or-build): if the
+    # base image is not in the local store, build it locally instead of
+    # letting the thin-image build pull it from ghcr.io. That keeps the
+    # test suite runnable with no registry access. The image reference is
+    # parsed from the thin Dockerfile's FROM line so forks work unchanged.
+    base_ref = None
+    with open(os.path.join("nginx", "nginx.dockerfile")) as f:
+        for line in f:
+            if line.startswith("FROM ") and "${BASE_TAG}" in line:
+                base_ref = line.split()[1].replace(":${BASE_TAG}", "")
+                break
+    if base_ref:
+        base_full = f"{base_ref}:{base_tag}"
+        if subprocess.run(
+            ["podman", "image", "inspect", base_full],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode != 0:
+            subprocess.check_call(
+                [
+                    "podman",
+                    "build",
+                    "-f",
+                    "nginx/openresty-base.dockerfile",
+                    "--tag",
+                    base_full,
+                    "./nginx",
+                ]
+            )
 
     subprocess.check_call(
         [
@@ -338,14 +394,8 @@ class ServerInstance:
 @pytest.fixture(scope="session")
 def setup_server(build_container: None, oidc_mock_idp: MockIdP):
     """A running nginx-webdav server for testing"""
-    # Find an available port.
-    open_port = 8280
-    for port in range(open_port, open_port + 100):
-        try:
-            socketserver.TCPServer(("", port), None)
-        except IOError:
-            open_port = port
-            break
+    # Bind an ephemeral host port (never hardcoded: see _free_port)
+    open_port = _free_port()
 
     # Configure the server (see nginx/lua/config.lua for schema)
     config = {
@@ -368,6 +418,7 @@ def setup_server(build_container: None, oidc_mock_idp: MockIdP):
         json.dump(config, f)
 
     # Start podman container
+    _preclean_container("nginx-unit-test-container")
     podman_cmd = [
         "podman",
         "run",
@@ -457,10 +508,25 @@ def setup_cluster(build_container: None, oidc_mock_idp: MockIdP):
         with open(f"nginx/lua/config{i}.json", "w") as f:
             json.dump(config, f)
 
+    # Idempotent pre-clean: containers or the network can be left behind by
+    # a crashed session (e.g. pytest killed mid-run), which otherwise fails
+    # every later run with name conflicts.
+    for i in range(nservers):
+        _preclean_container(f"nginx-webdav-test{i}")
+    subprocess.run(
+        ["podman", "network", "rm", "nginx-webdav-test"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
     # Set up a network for the containers
     subprocess.check_call(
         ["podman", "network", "create", "nginx-webdav-test"], stdout=subprocess.DEVNULL
     )
+
+    # Ephemeral host ports (container-internal ports stay 8580+i; see
+    # _free_port for why host ports must not be hardcoded)
+    host_ports = [_free_port() for _ in range(nservers)]
 
     # Start podman containers
     container_ids = []
@@ -470,7 +536,7 @@ def setup_cluster(build_container: None, oidc_mock_idp: MockIdP):
             "run",
             "-d",
             "-p",
-            f"{8580 + i}:{8580 + i}",
+            f"{host_ports[i]}:{8580 + i}",
             "--network",
             "nginx-webdav-test",
             "-v",
@@ -493,10 +559,10 @@ def setup_cluster(build_container: None, oidc_mock_idp: MockIdP):
     time.sleep(1)
     yield [
         ServerInstance(
-            port=8580 + i,
+            port=host_ports[i],
             container_id=container_id,
             podurl=f"http://nginx-webdav-test{i}:{8580 + i}/",
-            hosturl=f"http://localhost:{8580 + i}/",
+            hosturl=f"http://localhost:{host_ports[i]}/",
         )
         for i, container_id in enumerate(container_ids)
     ]
