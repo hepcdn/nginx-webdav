@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HEPCDN nginx-webdav — install</title>
-<meta name="description" content="HEPCDN's WebDAV origin server: OIDC/WLCG-authenticated data serving with cluster discovery and third-party copy. Install via container, RPM/yum, or source.">
+<meta name="description" content="HEPCDN's WebDAV origin server: OIDC/WLCG-authenticated data serving with cluster discovery and third-party copy. Install via Apptainer + systemd user service, container, RPM/yum, or source.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
@@ -133,8 +133,9 @@
         WLCG/OIDC bearer tokens, discovers peers by gossip, and moves data between
         sites with third-party copy. One binary, one service.</p>
       <div class="cta">
-        <a class="btn primary" href="#rpm">Install the RPM</a>
+        <a class="btn primary" href="#apptainer">Start rootless (Apptainer)</a>
         <a class="btn" href="#container">Run the container</a>
+        <a class="btn" href="#rpm">Install the RPM</a>
       </div>
     </div>
     <div class="term" aria-label="Quick install commands">
@@ -151,12 +152,102 @@ docker pull <span class="k">ghcr.io/hepcdn/nginx-webdav</span>:latest</pre>
   </div>
 
   <section id="ways">
-    <h2>Three ways in</h2>
+    <h2>Four ways in</h2>
     <p class="sub">Pick whichever matches where you are: a laptop for a look,
-      a RHEL-family host for a real origin, a container for orchestration.</p>
+      an HPC host with no root and no docker, a RHEL-family host for a real origin, a plain container for orchestration.</p>
+
+    <div class="recipe" id="apptainer">
+      <div class="num">01 · apptainer · systemd</div>
+      <div>
+        <h3>Rootless user service<span class="tag">start here</span></h3>
+        <p>How most sites actually run it: one runner script plus a systemd
+          <em>user</em> unit — no root, no docker daemon. <code>run-hepcdn.sh</code> pulls the
+          image with Apptainer, serves your data tree, and watches the registry,
+          so the unit rolls itself onto every new build.</p>
+        <div class="term"><div class="bar">~/.local/lib/hepcdn/run-hepcdn.sh
+          <button class="copy" data-copy="#a1">copy</button></div>
+<pre id="a1"><span class="c">#!/usr/bin/env bash</span>
+<span class="c"># run-hepcdn.sh — run a HEPCDN origin in Apptainer under a user systemd unit.</span>
+<span class="c"># Foreground process; exits cleanly when the published image changes so</span>
+<span class="c"># systemd (Restart=always) relaunches it on the new image.</span>
+set -uo pipefail
+
+IMAGE=${IMAGE:-ghcr.io/hepcdn/nginx-webdav:latest}
+SIF=${SIF:-$HOME/hepcdn/nginx-webdav.sif}
+DATA_DIR=${DATA_DIR:-$HOME/hepcdn/data}
+CHECK_INTERVAL=${CHECK_INTERVAL:-300}
+export SERVER_NAME=${SERVER_NAME:-$(hostname -f)} PORT=${PORT:-8080}
+export USE_SSL=${USE_SSL:-true}
+
+mkdir -p "$DATA_DIR" "$(dirname "$SIF")"
+
+digest() { # latest published digest on ghcr — anonymous, no registry login
+    local tok
+    tok=$(curl -sf "https://ghcr.io/token?scope=repository:hepcdn/nginx-webdav:pull" |
+          sed -n 's/.*"token":"\([^"]*\)".*/\1/p') || return 1
+    local auth="Bearer"
+    curl -sf -o /dev/null -D - -H "Authorization: $auth $tok" \
+        -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" \
+        "https://ghcr.io/v2/hepcdn/nginx-webdav/manifests/latest" |
+        tr -d '\r' | sed -n 's/^Docker-Content-Digest: //p'
+}
+
+apptainer pull -F "$SIF" "docker://$IMAGE" || exit 1
+
+MOUNTS=(-B "$DATA_DIR:/var/www/webdav")
+[ -d /etc/grid-security ] &amp;&amp; MOUNTS+=(-B /etc/grid-security:/etc/grid-security:ro)
+<span class="c"># optional tuning: -B ./config.json:/etc/nginx/lua/config.json:ro</span>
+
+<span class="c"># The journal hands us socket fds, which nginx cannot open() behind the</span>
+<span class="c"># image's /dev/std* log symlinks — give the container pipes that cat drains.</span>
+apptainer run --writable-tmpfs "${MOUNTS[@]}" "$SIF" 1&gt; &gt;(exec cat) 2&gt; &gt;(exec cat) &amp;
+PID=$!
+trap 'kill -QUIT "$PID" 2&gt;/dev/null' TERM INT   # QUIT = nginx graceful drain
+
+current=$(digest)
+while kill -0 "$PID" 2&gt;/dev/null; do
+    sleep "$CHECK_INTERVAL"
+    new=$(digest)
+    if [ -n "$current" ] &amp;&amp; [ -n "$new" ] &amp;&amp; [ "$new" != "$current" ]; then
+        echo "image updated ($new) — restarting unit onto the new build"
+        kill -QUIT "$PID"; wait "$PID" 2&gt;/dev/null
+        exit 0
+    fi
+done
+wait "$PID"</pre></div>
+        <div class="term" style="margin-top:1rem"><div class="bar">~/.config/systemd/user/hepcdn.service
+          <button class="copy" data-copy="#a2">copy</button></div>
+<pre id="a2">[Unit]
+Description=HEPCDN origin (nginx-webdav in Apptainer)
+
+[Service]
+ExecStart=%h/.local/lib/hepcdn/run-hepcdn.sh
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target</pre></div>
+        <div class="term" style="margin-top:1rem"><div class="bar">enable it
+          <button class="copy" data-copy="#a3">copy</button></div>
+<pre id="a3"><span class="c"># after saving both files to the paths above</span>
+<span class="p">$ </span>systemctl --user daemon-reload
+<span class="p">$ </span>systemctl --user enable --now hepcdn
+<span class="p">$ </span>sudo loginctl enable-linger $USER  <span class="c"># survive logout</span>
+<span class="p">$ </span>curl -k https://localhost:8080/webdav_health
+<span class="p">$ </span>journalctl --user -u hepcdn -f      <span class="c"># container logs</span></pre></div>
+        <p class="note">Tune via the env block at the top of the script. SSL is on by
+          default and takes <code>/etc/grid-security/hostcert.pem</code> /
+          <code>hostkey.pem</code> from the mounted grid-security dir (override with
+          <code>SSL_HOST_CERT</code> / <code>SSL_HOST_KEY</code>; <code>USE_SSL=false</code> for a first
+          no-certs try). Update checks hit the registry digest directly — no
+          external hash endpoint. <code>systemctl&nbsp;--user&nbsp;stop&nbsp;hepcdn</code> sends nginx a
+          graceful QUIT and drains in-flight transfers.</p>
+      </div>
+    </div>
 
     <div class="recipe" id="container">
-      <div class="num">01 · container</div>
+      <div class="num">02 · container</div>
       <div>
         <h3>Docker / Podman<span class="tag">works today</span></h3>
         <p>The reference deployment. Bind-mount your data tree and the GRID
@@ -174,7 +265,7 @@ docker pull <span class="k">ghcr.io/hepcdn/nginx-webdav</span>:latest</pre>
     </div>
 
     <div class="recipe" id="rpm">
-      <div class="num">02 · rpm / yum</div>
+      <div class="num">03 · rpm / yum</div>
       <div>
         <h3>dnf on RHEL 9 &amp; clones<span class="tag">el9 · x86_64 · aarch64</span></h3>
         <p>The same OpenResty build as the container, packaged with a systemd
@@ -195,7 +286,7 @@ docker pull <span class="k">ghcr.io/hepcdn/nginx-webdav</span>:latest</pre>
     </div>
 
     <div class="recipe" id="source">
-      <div class="num">03 · source</div>
+      <div class="num">04 · source</div>
       <div>
         <h3>Build it yourself</h3>
         <p>The gateway is Lua on OpenResty — reading the source is the fastest
