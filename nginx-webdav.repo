@@ -1,0 +1,7 @@
+[hepcdn-nginx-webdav]
+name=HEPCDN nginx-webdav (el9)
+baseurl=https://hepcdn.github.io/nginx-webdav/rpm/el9/$basearch/
+enabled=1
+gpgcheck=0
+# gpgcheck=0: releases are not GPG-signed yet. Every asset was still
+# built by CI from this repository and transferred over HTTPS.

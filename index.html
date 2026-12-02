@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HEPCDN nginx-webdav &mdash; yum repository</title>
+<style>
+ body{font-family:system-ui,sans-serif;max-width:46rem;margin:3rem auto;padding:0 1rem;line-height:1.55;color:#24292f}
+ code,pre{background:#f6f8fa;border-radius:6px;font-size:.92em}
+ code{padding:.15em .35em}pre{padding:1em;overflow:auto}pre code{padding:0}
+ a{color:#0969da}h1{border-bottom:1px solid #d0d7de;padding-bottom:.3em}
+ .muted{color:#57606a}
+</style></head><body>
+<h1>HEPCDN nginx-webdav &mdash; yum repository</h1>
+<p>RPMs for RHEL&nbsp;9 and clones (AlmaLinux, Rocky), published automatically
+from <a href="https://github.com/hepcdn/nginx-webdav/releases">GitHub releases</a>
+of <a href="https://github.com/hepcdn/nginx-webdav">hepcdn/nginx-webdav</a>.</p>
+<h2>Enable the repository</h2>
+<pre><code>sudo dnf config-manager --add-repo https://hepcdn.github.io/nginx-webdav/nginx-webdav.repo
+sudo dnf install nginx-webdav
+sudo systemctl enable --now nginx-webdav</code></pre>
+<h2>Repository layout</h2>
+<ul>
+<li><a href="rpm/el9/x86_64/repodata/repomd.xml">rpm/el9/x86_64/</a></li>
+<li><a href="rpm/el9/aarch64/repodata/repomd.xml">rpm/el9/aarch64/</a></li>
+</ul>
+<p class="muted">Every published GitHub release is mirrored here by the
+<code>rpm-repo.yml</code> workflow. Packages are currently unsigned
+(<code>gpgcheck=0</code>).</p>
+</body></html>
