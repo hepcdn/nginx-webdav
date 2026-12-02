@@ -2,6 +2,17 @@
 
 This project prototypes an Nginx server deployed in a Podman container with a protected directory that supports read-write access using WebDAV, authenticated with OpenIDConnect bearer tokens signed by the CMS IAM.
 
+## Performance requirement
+
+This system is intended to sustain **hundreds of files in flight concurrently at
+100 or 400 Gb/s**. This is a hard requirement, not a tuning target: code on the
+data path (request handling, PUT/GET/TPC streaming, checksumming) must never
+block the nginx worker event loop — no synchronous file I/O, no blocking DNS,
+no subprocesses inside request handlers. (CPU work on the loop is acceptable
+when it is bounded per yield, e.g. the per-chunk checksum; what is forbidden is
+waiting.) One blocking call on a worker stalls every other transfer sharing
+it, so event-loop blocking in data-path code is treated as a defect in review.
+
 Relevant docs:
 - lua-nginx-module https://github.com/openresty/lua-nginx-module
 - lua-resty-openidc https://github.com/zmartzone/lua-resty-openidc
