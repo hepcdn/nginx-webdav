@@ -1,0 +1,17 @@
+# Configuration for the nginx-webdav systemd service.
+#
+# These are the same knobs as the container environment variables (see
+# README.md); unset values fall back to the defaults in
+# /usr/libexec/nginx-webdav/docker-entrypoint.sh. Uncomment and edit, then
+# `systemctl restart nginx-webdav`.
+
+#SERVER_NAME=localhost
+#PORT=8080
+#USE_SSL=false
+#SERVER_ADDRESS=http://localhost:8080/
+#SSL_HOST_CERT=/etc/grid-security/hostcert.pem
+#SSL_HOST_KEY=/etc/grid-security/hostkey.pem
+#SSL_CERT_DIR=/etc/grid-security/certificates
+#IPV4ONLY=false
+#DEBUG=false
+#LUA_CODE_CACHE=on

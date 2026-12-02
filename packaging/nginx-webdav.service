@@ -1,0 +1,28 @@
+[Unit]
+Description=HEPCDN nginx-webdav data gateway
+Documentation=https://github.com/hepcdn/nginx-webdav
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Operator configuration (same knob names as the container environment;
+# defaults live in docker-entrypoint.sh).
+EnvironmentFile=-/etc/sysconfig/nginx-webdav
+# VERSION reported by the server itself (gossip, User-Agent).
+EnvironmentFile=/usr/libexec/nginx-webdav/version
+# The entrypoint renders /etc/nginx/conf.d/site.conf from the environment and
+# starts the private dnsmasq on :5353, then execs nginx — identical startup
+# to the container ENTRYPOINT.
+ExecStart=/usr/libexec/nginx-webdav/docker-entrypoint.sh /usr/local/openresty/nginx/sbin/nginx -g "daemon off;"
+ExecReload=/bin/kill -s HUP $MAINPID
+Restart=on-failure
+# mixed: SIGTERM the nginx main process on stop; the backgrounded dnsmasq
+# child is reaped via the cgroup.
+KillMode=mixed
+TimeoutStopSec=30
+# The gateway runs as root: it must read hostcert/hostkey and set per-user
+# file ownership on writes (see the per-user ownership feature).
+
+[Install]
+WantedBy=multi-user.target

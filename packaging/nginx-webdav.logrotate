@@ -1,0 +1,14 @@
+/usr/local/openresty/nginx/logs/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    sharedscripts
+    postrotate
+        if [ -f /usr/local/openresty/nginx/logs/nginx.pid ]; then
+            kill -USR1 "$(cat /usr/local/openresty/nginx/logs/nginx.pid)" >/dev/null 2>&1 || :
+        fi
+    endscript
+}

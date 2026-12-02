@@ -1,0 +1,4 @@
+# nginx-webdav runtime directories: nginx.conf puts the temp paths under
+# /var/run/openresty (the container creates them at image build time).
+# nginx creates its own subdirectories below this one at startup.
+d /run/openresty 0755 root root -
