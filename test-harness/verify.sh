@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
-# End-to-end verification of the HEPCDN test cluster:
-#   1. all four nodes healthy
+# End-to-end verification of the HEPCDN test cluster (2 sites x 4 servers +
+# site/regional redirectors, topology.sh is the source of truth):
+#   0. docker-compose.yml services match topology.sh (drift guard)
+#   1. every service healthy (12: 8 servers + 4 redirectors)
 #   2. mock IdP mints WLCG tokens
-#   3. gossip forms a 4-node cluster (every node sees 4/4 alive peers)
-#   4. WebDAV PUT/GET on node-eu-1 + TPC third-party copy node-eu-1 -> node-eu-2 + GET
-#   5. host port forwarding: the published ports (20443, 20081-20084)
-#      answer TLS handshakes from the host
+#   3. data plane forms: every server sees 8/8 alive peers; control plane
+#      stays separate: no redirector appears in any server's peer list, and
+#      each redirector sees only itself
+#   4. WebDAV PUT/GET; hierarchical redirect (GET via regional redirector ->
+#      site redirector -> holder, byte-compared); cross-site TPC copy;
+#      404 through the redirect chain for a missing file
+#   5. host port forwarding: the published ports (topology.sh
+#      SERVICE_PORTS + IdP 20443) answer TLS handshakes from the host
 #
-# Steps 1-4 run INSIDE the compose network via the IdP container
+# Steps 0-4 run INSIDE the compose network via the IdP container
 # (`docker exec hepcdn-idp`, or `podman exec` / `nerdctl exec` when
 # CONTAINER_RUNTIME=podman/nerdctl): container-to-container traffic is
 # the stable path, and it is the same path real cluster clients use.
-# Step 5 exercises the separate host-side forwarding layer (docker
-# daemon, podman machine, or Rancher Desktop's VM agent), which can be
-# wedged even while the in-cluster checks pass. The docker-published
-# ports (IdP 20443, nodes 20081-20084, all >20000 to avoid host service
-# conflicts) remain available for ad-hoc use.
+# Redirect checks must run in-cluster: redirectors hand out cluster-name
+# Location URLs that do not resolve on the host. Step 5 exercises the
+# separate host-side forwarding layer (docker daemon, podman machine, or
+# Rancher Desktop's VM agent), which can be wedged even while the
+# in-cluster checks pass.
 #
 # Runtime: docker by default; CONTAINER_RUNTIME=podman or =nerdctl uses
 # that runtime (e.g. nerdctl + "nerdctl compose" hosted in Rancher
@@ -41,11 +47,10 @@ case "$RUNTIME" in
 esac
 command -v "$RUNTIME" >/dev/null || fail "$RUNTIME not found in PATH"
 
-# CLI node index (1..4, used by hepcdn_http.py and the loops below) -> cluster name.
-declare -a NODES=(_ node-eu-1 node-eu-2 node-us-1 node-us-2)
+source "$(dirname "$0")/topology.sh"   # cluster shape (single source of truth)
 
 # The stack must already be up: verify checks, it does not build. Without
-# this probe a missing cluster surfaces as a confusing "node-eu-1 not healthy"
+# this probe a missing cluster surfaces as a confusing "node-eu-leaf-1 not healthy"
 # (docker exec fails with "no such container", which looks like a health
 # problem instead of "the stack was torn down").
 if ! $RUNTIME exec hepcdn-idp true >/dev/null 2>&1; then
@@ -72,13 +77,22 @@ runpy() {
   return $rc
 }
 
-SRC1="https://node-eu-1:8080"   # in-cluster name, resolvable from node-eu-2 (TPC source)
+SRC1="https://node-eu-leaf-1:8080"   # in-cluster name, resolvable from peers (TPC source)
 
-echo "==> 1/5 node health"
-for i in 1 2 3 4; do
-  body=$(runpy health $i) || fail "${NODES[$i]} not healthy (see: $RUNTIME compose logs ${NODES[$i]}) - $body"
-  [[ "$body" == OK\ * ]] || fail "${NODES[$i]} unexpected health body: $body"
-  echo "  ${NODES[$i]}: $body"
+echo "==> 0/5 topology drift guard (docker-compose.yml vs topology.sh)"
+want=$(printf '%s\n' idp "${ALL_SERVICES[@]}" | sort)
+have=$($RUNTIME compose config --services 2>/dev/null | sort)
+if [[ "$want" != "$have" ]]; then
+  diff <(printf '%s\n' "$want") <(printf '%s\n' "$have") || true
+  fail "docker-compose.yml services do not match topology.sh"
+fi
+echo "  compose services match topology.sh (${#ALL_SERVICES[@]} services + idp)"
+
+echo "==> 1/5 service health"
+for n in "${ALL_SERVICES[@]}"; do
+  body=$(runpy health "$n") || fail "$n not healthy (see: $RUNTIME compose logs $n) - $body"
+  [[ "$body" == OK\ * ]] || fail "$n unexpected health body: $body"
+  echo "  $n: $body"
 done
 
 echo "==> 2/5 minting tokens from the mock IdP"
@@ -86,44 +100,87 @@ runpy mint hepcdn "storage.read:/ hepcdn.access" > /dev/null || fail "IdP /mint 
 runpy mint rw "openid offline_access storage.read:/ storage.create:/" > /dev/null || fail "IdP /mint unreachable (rw token)"
 echo "  minted hepcdn.access + read/create tokens (issuer https://idp:8443/)"
 
-echo "==> 3/5 cluster formation (every node must see 4/4 alive peers)"
+echo "==> 3/5 cluster formation"
 ok=0
 for attempt in $(seq 1 30); do
   ok=0
-  for i in 1 2 3 4; do
-    n=$(runpy gossip-count $i hepcdn 2>/dev/null | tail -1 || echo 0)
-    [[ "$n" == "4" ]] && ok=$((ok+1))
+  for n in "${DATA_PLANE[@]}"; do
+    c=$(runpy gossip-count "$n" hepcdn 2>/dev/null | tail -1 || echo 0)
+    [[ "$c" == "${#DATA_PLANE[@]}" ]] && ok=$((ok+1))
   done
-  echo "  attempt $attempt: $ok/4 nodes have the full peer view"
-  [[ $ok -eq 4 ]] && break
+  echo "  attempt $attempt: $ok/${#DATA_PLANE[@]} data-plane servers see the full peer view"
+  [[ $ok -eq ${#DATA_PLANE[@]} ]] && break
   sleep 2
 done
-[[ $ok -eq 4 ]] || { $RUNTIME compose logs --tail=50; fail "cluster did not form within 60s"; }
+[[ $ok -eq ${#DATA_PLANE[@]} ]] || { $RUNTIME compose logs --tail=50; fail "data plane did not form within 60s"; }
 
-echo "  peer view reported by node-eu-1:"
-runpy gossip-view 1 hepcdn | sed 's/^/    /'
+# Control/data plane separation: redirectors must never appear in a server's
+# peer list (they seed nobody and gossip nothing), and each redirector's own
+# view must contain only itself.
+for n in "${DATA_PLANE[@]}"; do
+  leak=$(runpy gossip-peers "$n" hepcdn | grep -c 'redirector' || true)
+  [[ "$leak" == "0" ]] || fail "$n leaked redirector(s) into its data-plane peer list"
+done
+for n in "${SITE_REDIRECTORS[@]}" "${REGIONAL_REDIRECTORS[@]}"; do
+  view=$(runpy gossip-peers "$n" hepcdn | grep -v "^https://${n}:8080/$" | grep -c . || true)
+  [[ "$view" == "0" ]] || fail "redirector $n joined the data plane: $(runpy gossip-peers "$n" hepcdn | tr '\n' ' ')"
+done
+echo "  data plane converged 8/8; redirectors verified OUT of the data plane"
 
-echo "==> 4/5 WebDAV + TPC"
+echo "  peer view reported by node-eu-leaf-1:"
+runpy gossip-view node-eu-leaf-1 hepcdn | sed 's/^/    /'
+
+echo "==> 4/5 WebDAV + hierarchical redirect + TPC"
 FNAME="hello-$$-$RANDOM.txt"   # fresh name per run: PUT is always 201-created
-put=$(runpy put 1 /webdav/$FNAME rw "Hello, HEPCDN test cluster!" | head -1)
-[[ "$put" == "201" ]] || fail "PUT to node-eu-1 returned $put"
-echo "  PUT  node-eu-1 /webdav/$FNAME -> 201 created"
+BODY="Hello, HEPCDN test cluster!"
 
-got=$(runpy get 1 /webdav/$FNAME rw)
-[[ "$got" == "Hello, HEPCDN test cluster!" ]] || fail "GET from node-eu-1 returned: $got"
-echo "  GET  node-eu-1 /webdav/$FNAME -> OK"
+put=$(runpy put node-eu-leaf-1 /webdav/$FNAME rw "$BODY" | head -1)
+[[ "$put" == "201" ]] || fail "PUT to node-eu-leaf-1 returned $put"
+echo "  PUT  node-eu-leaf-1 /webdav/$FNAME -> 201 created"
 
-copy=$(runpy copy 2 /webdav/$FNAME rw "$SRC1/webdav/$FNAME" rw | head -1)
+got=$(runpy get node-eu-leaf-1 /webdav/$FNAME rw)
+[[ "$got" == "$BODY" ]] || fail "GET from node-eu-leaf-1 returned: $got"
+echo "  GET  node-eu-leaf-1 /webdav/$FNAME -> OK"
+
+# Hierarchical read: client -> regional redirector -> site redirector ->
+# holder. The redirector chain must land on the holder (node-eu-leaf-1) and
+# the bytes must match.
+rf=$(runpy get-follow redirector-reg-eu /redirect/$FNAME rw) \
+  || fail "GET /redirect/$FNAME via redirector-reg-eu failed"
+[[ "$rf" == *"$BODY"* ]] || fail "regional redirect GET returned wrong bytes: $rf"
+[[ "$rf" == *"node-eu-leaf-1"* ]] || fail "regional redirect chain did not resolve to the holder: $rf"
+[[ "$rf" == "#HOPS "* ]] || fail "get-follow printed no hop line: $rf"
+echo "  REDIRECT via redirector-reg-eu -> node-eu-leaf-1 -> OK ($(printf '%s' "$rf" | sed -n 's/^#HOPS //p;q'))"
+
+# A missing file must be a clean 404 all the way through the hierarchy.
+if runpy get-follow redirector-reg-us /redirect/nope-$$-$RANDOM.txt rw >/dev/null 2>&1; then
+  fail "redirect GET for a missing file did not 404"
+fi
+echo "  REDIRECT missing file -> 404 through the hierarchy (expected)"
+
+copy=$(runpy copy node-us-leaf-2 /webdav/$FNAME rw "$SRC1/webdav/$FNAME" rw | head -1)
 [[ "$copy" == "202" ]] || fail "TPC COPY returned $copy"
-echo "  COPY node-eu-1 -> node-eu-2 (TPC) -> 202 accepted"
+echo "  COPY node-eu-leaf-1 -> node-us-leaf-2 (TPC, cross-region) -> 202 accepted"
 
-got2=$(runpy get 2 /webdav/$FNAME rw)
-[[ "$got2" == "Hello, HEPCDN test cluster!" ]] || fail "GET from node-eu-2 returned: $got2"
-echo "  GET  node-eu-2 /webdav/$FNAME -> OK"
+got2=$(runpy get node-us-leaf-2 /webdav/$FNAME rw)
+[[ "$got2" == "$BODY" ]] || fail "GET from node-us-leaf-2 returned: $got2"
+echo "  GET  node-us-leaf-2 /webdav/$FNAME -> OK"
+
+# Cross-region visibility through the hierarchy, asserted deterministically:
+# a SECOND file that exists ONLY in the US (landed there via TPC into the
+# xfer pool), so the redirector has exactly one legal answer.
+FNAME2="cross-$$-$RANDOM.txt"
+copy2=$(runpy copy node-us-xfer /webdav/$FNAME2 rw "$SRC1/webdav/$FNAME" rw | head -1)
+[[ "$copy2" == "202" ]] || fail "TPC COPY to node-us-xfer returned $copy2"
+rf2=$(runpy get-follow redirector-reg-eu /redirect/$FNAME2 rw) \
+  || fail "GET /redirect/$FNAME2 via redirector-reg-eu failed"
+[[ "$rf2" == *"node-us-xfer"* ]] || fail "regional redirect did not resolve the US-only copy to node-us-xfer: $rf2"
+[[ "$rf2" == *"$BODY"* ]] || fail "cross-region redirect GET returned wrong bytes: $rf2"
+echo "  REDIRECT via redirector-reg-eu finds the US-only TPC copy on node-us-xfer -> OK"
 
 echo "==> 5/5 host port forwarding (published ports from the host)"
 if check_host_ports; then
-  echo "  idp 20443 + node-eu-1..node-us-2 20081-20084 all reachable from the host"
+  echo "  IdP + all ${#ALL_SERVICES[@]} services reachable from the host on their published ports"
 else
   port_forwarding_hint
   fail "host port forwarding failed: published ports unreachable from the host"

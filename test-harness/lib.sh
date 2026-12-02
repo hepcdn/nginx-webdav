@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Shared host-port-check helpers for setup.sh and verify.sh (sourced, not
 # executed). Expects $RUNTIME to be set by the caller ('docker', 'podman'
-# or 'nerdctl').
+# or 'nerdctl') and topology.sh to be sourced (ALL_SERVICES, SERVICE_PORTS).
 #
-# The published ports (20443 IdP, 20081-20084 nodes, loopback-bound) must
-# accept a TLS handshake from the host against the test CA. In-cluster
-# health does not prove this: host-side port forwarding (the docker daemon,
-# the podman machine, or Rancher Desktop's VM agent) is a separate layer
-# that can be wedged while everything inside the compose network works.
+# The published ports (IdP 20443 + every service port in topology.sh,
+# loopback-bound) must accept a TLS handshake from the host against the test
+# CA. In-cluster health does not prove this: host-side port forwarding (the
+# docker daemon, the podman machine, or Rancher Desktop's VM agent) is a
+# separate layer that can be wedged while everything inside the compose
+# network works.
 #
 # Knobs:
 #   HARNESS_HOST_PORT_TIMEOUT  probe timeout in seconds (default 90)
@@ -19,21 +20,30 @@
 probe_host_ports() {
   local timeout="${1:-${HARNESS_HOST_PORT_TIMEOUT:-90}}" fails
   local deadline=$(( $(date +%s) + timeout ))
+  # Publish list (name:port) from topology.sh + the IdP's fixed port.
+  local pairs=("idp:20443")
+  local n
+  for n in "${ALL_SERVICES[@]}"; do pairs+=("$n:${SERVICE_PORTS[$n]}"); done
   while :; do
-    fails=$(python3 - <<'PYEOF'
-import socket, ssl
+    # A crash of the probe helper (e.g. missing certs/ca-bundle.pem) must NOT
+    # read as "all ports good" - fail loudly instead of returning empty.
+    if ! fails=$(PAIRS="${pairs[*]}" python3 - <<'PYEOF'
+import os, socket, ssl
 ctx = ssl.create_default_context(cafile="certs/ca-bundle.pem")
 bad = []
-for name, port in [("idp", 20443), ("node-eu-1", 20081), ("node-eu-2", 20082),
-                   ("node-us-1", 20083), ("node-us-2", 20084)]:
+for pair in os.environ["PAIRS"].split():
+    name, port = pair.rsplit(":", 1)
     try:
-        with socket.create_connection(("localhost", port), timeout=3) as s:
+        with socket.create_connection(("localhost", int(port)), timeout=3) as s:
             ctx.wrap_socket(s, server_hostname="localhost").close()
     except Exception:
-        bad.append(f"{name}:{port}")
+        bad.append(pair)
 print(" ".join(bad))
 PYEOF
-)
+    ); then
+      echo "    port probe helper failed (is certs/ca-bundle.pem present? run setup.sh)" >&2
+      return 1
+    fi
     if [[ -z "$fails" ]]; then
       return 0
     fi

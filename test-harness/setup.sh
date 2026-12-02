@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # One-shot setup for the HEPCDN test cluster (this file lives in
-# test-harness/; nodes are built from the repo's nginx/ by compose):
-#   1. generate the test CA + self-signed certs (idp, node-eu-1..node-us-2)
-#   2. write per-node config.json (seed peers, issuer, IdP pubkey, client creds)
+# test-harness/; servers are built from the repo's nginx/ by compose):
+#   1. generate the test CA + self-signed certs (idp + all services in
+#      topology.sh: 2 sites x (2 leaves + access + xfer) + 2 site + 2
+#      regional redirectors)
+#   2. write per-service config.json (data plane: full-mesh gossip seeds;
+#      redirectors: empty seeds + static redirect_peers upstreams)
 #   3. start the stack: <runtime> compose up -d --build
-#   4. warn if the published host ports (20443, 20081-20084) are not
-#      reachable (the hard check lives in verify.sh)
+#   4. warn if the published host ports are not reachable (the hard check
+#      lives in verify.sh)
 #
 # Usage: ./setup.sh [--force]   (--force regenerates certs)
 #
@@ -48,7 +51,8 @@ if [[ "$RUNTIME" == "nerdctl" ]]; then
   echo "==> nerdctl: containerd reachable"
 fi
 
-source "$(dirname "$0")/lib.sh"   # shared host-port check helpers (also used by verify.sh)
+source "$(dirname "$0")/topology.sh"   # cluster shape (single source of truth)
+source "$(dirname "$0")/lib.sh"        # shared host-port check helpers (also used by verify.sh)
 
 # --- 1. certificates ----------------------------------------------------------
 regen_certs=false
@@ -58,7 +62,8 @@ else
   echo "==> Generating test CA and self-signed certs"
   regen_certs=true
   rm -rf certs
-  mkdir -p certs/idp certs/node-eu-1 certs/node-eu-2 certs/node-us-1 certs/node-us-2 certs/ca-bundle-dir
+  mkdir -p certs/idp certs/ca-bundle-dir
+  for n in "${ALL_SERVICES[@]}"; do mkdir -p "certs/$n"; done
 
   # CA extensions: modern OpenSSL (e.g. Python 3.13's ssl) rejects CAs without
   # keyUsage keyCertSign, so make this a properly-formed X.509v3 CA.
@@ -69,7 +74,7 @@ else
     -addext "subjectKeyIdentifier=hash" \
     -keyout certs/ca.key -out certs/ca.pem 2>/dev/null
 
-  for n in idp node-eu-1 node-eu-2 node-us-1 node-us-2; do
+  for n in idp "${ALL_SERVICES[@]}"; do
     openssl req -newkey rsa:2048 -nodes -keyout "certs/$n/key.pem" \
       -subj "/CN=$n" -out "certs/$n/csr.pem" 2>/dev/null
     printf "subjectAltName=DNS:%s,DNS:localhost\n" "$n" > "certs/$n/san.cnf"
@@ -84,21 +89,24 @@ else
   openssl rehash certs/ca-bundle-dir >/dev/null
 fi
 
-# --- 2. per-node config ---------------------------------------------------------
+# --- 2. per-service config ----------------------------------------------------
 PUBKEY_FILE=$(mktemp)
 openssl pkey -in certs/idp/key.pem -pubout -out "$PUBKEY_FILE"
 
 mkdir -p config
-# CLI node index (1..4) -> cluster name; matches docker-compose.yml service names.
-declare -a NODES=(_ node-eu-1 node-eu-2 node-us-1 node-us-2)
-for i in 1 2 3 4; do
+addr() { printf 'https://%s:8080/' "$1"; }   # cluster-internal base URL
+
+# Data plane: full-mesh gossip seeds (the other 7 servers). Leaves answer
+# /redirect from the gossip peer set (unset redirect_peers), exactly as the
+# 4-node harness did.
+for name in "${DATA_PLANE[@]}"; do
   seeds=""
-  for j in 1 2 3 4; do
-    if [[ $i -ne $j ]]; then seeds+="https://${NODES[$j]}:8080/,"; fi
+  for other in "${DATA_PLANE[@]}"; do
+    if [[ "$other" != "$name" ]]; then seeds+="$(addr "$other"),"; fi
   done
   seeds="${seeds%,}"
   HCID=$(( (RANDOM << 15) ^ RANDOM ))
-  python3 - "${NODES[$i]}" "$seeds" "$HCID" "$PUBKEY_FILE" <<'EOF'
+  python3 - "$name" "$seeds" "$HCID" "$PUBKEY_FILE" <<'EOF'
 import json, sys
 
 name, seeds, hcid, pubfile = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
@@ -118,6 +126,42 @@ with open(f"config/{name}.json", "w") as f:
 print(f"    config/{name}.json (health_check_id={hcid})")
 EOF
 done
+
+# Redirectors: control plane only. No gossip seeds (they must never join the
+# data-plane peer lists); their /redirect upstream set is static, and each
+# entry carries the endpoint to probe (`redirect_peers` in config.lua):
+#   site redirector      -> its site's 4 servers at /webdav/
+#   regional redirector  -> the region's 2 site redirectors at /redirect/
+gen_redirector_config() {
+  local name="$1" endpoint="$2"; shift 2
+  local upstreams=""
+  for u in "$@"; do upstreams+="$(addr "$u")${endpoint}/,"; done   # addr ends with /
+  upstreams="${upstreams%,}"
+  local hcid=$(( (RANDOM << 15) ^ RANDOM ))
+  python3 - "$name" "$upstreams" "$hcid" "$PUBKEY_FILE" <<'EOF'
+import json, sys
+
+name, upstreams, hcid, pubfile = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+config = {
+    # no seed_peers: a redirector is not part of the data plane
+    "seed_peers": "",
+    "redirect_peers": upstreams,
+    "openidc_iss": "https://idp:8443/",
+    "openidc_pubkey": open(pubfile).read(),
+    "openidc_client_id": "hepcdn",
+    "openidc_client_secret": "hepcdn-secret",
+    "public_client_id": "hepcdn-public",
+    "health_check_id": hcid,
+}
+with open(f"config/{name}.json", "w") as f:
+    json.dump(config, f, indent=2)
+print(f"    config/{name}.json (health_check_id={hcid}, redirect_peers={upstreams})")
+EOF
+}
+gen_redirector_config redirector-site-eu webdav  node-eu-leaf-1 node-eu-leaf-2 node-eu-access node-eu-xfer
+gen_redirector_config redirector-site-us webdav  node-us-leaf-1 node-us-leaf-2 node-us-access node-us-xfer
+gen_redirector_config redirector-reg-eu  redirect redirector-site-eu redirector-site-us
+gen_redirector_config redirector-reg-us  redirect redirector-site-eu redirector-site-us
 rm -f "$PUBKEY_FILE"
 
 # --- 3. bring the stack up -------------------------------------------------------
@@ -139,7 +183,7 @@ $RUNTIME compose ps
 # some runtimes (see README), so a runner networking hiccup must not turn
 # setup red here - the hard check lives in verify.sh.
 if check_host_ports; then
-  echo "  all five published ports reachable from the host"
+  echo "  all published ports reachable from the host"
 else
   echo "WARN: host port forwarding not available (published ports unreachable from the host)." >&2
   echo "      In-cluster traffic is unaffected; verify.sh treats this as fatal." >&2
