@@ -62,6 +62,17 @@ sudo dnf install ./nginx-webdav-<version>-1.el9.x86_64.rpm
 sudo systemctl enable --now nginx-webdav
 ```
 
+Or install it once and keep it updated through the project yum repository
+(published on GitHub Pages; every GitHub release is mirrored into it
+automatically):
+
+```sh
+sudo dnf config-manager --add-repo https://hepcdn.github.io/nginx-webdav/nginx-webdav.repo
+sudo dnf install nginx-webdav
+sudo systemctl enable --now nginx-webdav
+# later: sudo dnf update nginx-webdav
+```
+
 Configuration lives in `/etc/sysconfig/nginx-webdav` — the same knob names
 as the container environment variables listed above (defaults come from
 `/usr/libexec/nginx-webdav/docker-entrypoint.sh`) — plus
