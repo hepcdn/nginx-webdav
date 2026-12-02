@@ -31,9 +31,14 @@ Practical rules:
   `getaddrinfo`.
 
 Rejected approaches — do not re-propose without new evidence: `O_NONBLOCK` on regular
-files (Linux ignores it for read/write), io_uring (Docker's default seccomp profile blocks
-`io_uring_setup`/`io_uring_enter`, moby#46762), OpenResty `-plus` (commercial), busy-poll
+files (Linux ignores it for read/write), OpenResty `-plus` (commercial), busy-poll
 libuv event pumping (`uv.run("once") + ngx.sleep`).
+
+Deferred, not dead: **io_uring**. `io_uring_setup`/`io_uring_enter` are blocked by
+Docker's *default* seccomp profile (moby#46762), but that is a policy default, not a
+limit — a custom seccomp profile can allow those syscalls. Treat io_uring as on the
+table whenever benchmarks show the thread-pool offload is the bottleneck and the site
+will carry the profile.
 
 ## Layout you need
 
