@@ -157,4 +157,6 @@ def test_put_mkdir(
 
     response = httpx.put(path, headers=wlcg_create_header, content=data)
     assert_status(response, httpx.codes.INTERNAL_SERVER_ERROR)
-    assert response.text == "failed to open file: /var/www/webdav/test_mkdir/blah.txt/more.txt: Not a directory\n"
+    # ngx.io error strings are lowercase and lack the path; sink_to_file
+    # re-adds the path (casing follows the module's strerror text).
+    assert response.text == "failed to open file: /var/www/webdav/test_mkdir/blah.txt/more.txt: not a directory\n"

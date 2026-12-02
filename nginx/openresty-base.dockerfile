@@ -16,6 +16,10 @@ FROM docker.io/almalinux:9 as build
 
 ARG RESTY_VERSION="1.31.8.1"
 ARG RESTY_LUAROCKS_VERSION="3.13.0"
+# tokers/lua-io-nginx-module: non-blocking file I/O for ngx_lua, offloaded to
+# nginx's thread pool (provides `require "ngx.io"`; see lua/fileutil.lua and
+# issue #104). Pinned to a commit for reproducible builds.
+ARG LUA_IO_NGINX_MODULE_SHA="ed5decf2408d0546d1103e1c9246524e9cd25c2b"
 # This file is built unchanged for every platform the CD workflow targets
 # (linux/amd64 and linux/arm64, the latter under QEMU) and published under
 # one tag as a multi-arch manifest list — no arch-specific content needed
@@ -30,6 +34,8 @@ COPY set-default-verify-dir.patch .
 
 RUN curl -Ol https://openresty.org/download/openresty-${RESTY_VERSION}.tar.gz \
     && tar -xzf openresty-${RESTY_VERSION}.tar.gz \
+    && curl -fSL "https://codeload.github.com/tokers/lua-io-nginx-module/tar.gz/${LUA_IO_NGINX_MODULE_SHA}" -o lua-io-nginx-module.tar.gz \
+    && tar -xzf lua-io-nginx-module.tar.gz \
     && cd openresty-${RESTY_VERSION} \
     && patch bundle/nginx-1.31.8/src/event/ngx_event_openssl.c ../set-default-verify-dir.patch \
     && ./configure \
@@ -37,6 +43,8 @@ RUN curl -Ol https://openresty.org/download/openresty-${RESTY_VERSION}.tar.gz \
         --with-pcre-jit \
         --with-http_v2_module \
         --with-http_v3_module \
+        --with-threads \
+        --add-module=../lua-io-nginx-module-${LUA_IO_NGINX_MODULE_SHA} \
         -j2 \
     && make -j$(nproc 2>/dev/null || echo 2) \
     && make install \
