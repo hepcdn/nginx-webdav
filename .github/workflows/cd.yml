@@ -166,3 +166,97 @@ jobs:
                 --tag "$IMAGE_NAME-$arch" ./nginx
             done
           fi
+
+  rpm:
+    name: RPM build (${{ matrix.arch }})
+    # RPMs ship as GitHub release assets for RHEL 9 and its clones
+    # (AlmaLinux/Rocky). They bundle the base image's OpenResty tree, so
+    # this job rides on the container build having published (or locally
+    # built) that base.
+    needs: build
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write    # gh release upload (release events)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            platform: linux/amd64
+            docker_arch: amd64
+          - arch: aarch64
+            platform: linux/arm64
+            docker_arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up QEMU
+        # rpmbuild for arm64 runs emulated, like the emulated base-image
+        # compile in the build job.
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Compute base image tag
+        # Must match the build job's derivation (see openresty-base.dockerfile).
+        id: base_tag
+        run: |
+          RESTY_VERSION=$(sed -n 's/^ARG RESTY_VERSION="\([^"]*\)".*/\1/p' nginx/openresty-base.dockerfile)
+          [ -n "$RESTY_VERSION" ] || { echo "could not parse RESTY_VERSION from nginx/openresty-base.dockerfile" >&2; exit 1; }
+          echo "tag=resty-${RESTY_VERSION}-$(sha256sum nginx/openresty-base.dockerfile | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: Compute version
+        id: version
+        run: |
+          VERSION=$(echo "${{ github.ref }}" | sed -e 's,.*/\(.*\),\1,')
+          if [[ "${{ github.ref }}" == "refs/tags/"* ]]; then
+            VERSION=$(echo "$VERSION" | sed -e 's/^v//')
+          else
+            # Not a tag: stamp as <tag>~<n>~g<sha> ('-' is illegal in an
+            # RPM version; '~' keeps it ordered BELOW the released tag).
+            VERSION=$(git describe --tags --match 'v[0-9]*' | sed -e 's/^v//' -e 's/-/~/g')
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # Version the server reports about itself (mirrors the app image's
+          # BUILD_VERSION: tag + exact commit).
+          echo "reported=${VERSION}-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure base image for platform
+        # Prefer the published multi-arch base; build it locally for this
+        # platform when the registry does not have it yet (new base on a PR
+        # or dispatch — same policy as the build job).
+        run: |
+          BASE_IMAGE=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[A-Z]' '[a-z]')/nginx-webdav-base:${{ steps.base_tag.outputs.tag }}
+          if docker manifest inspect --verbose "$BASE_IMAGE" 2>/dev/null | grep -q "\"architecture\": \"${{ matrix.docker_arch }}\""; then
+            echo "BASE_IMAGE=$BASE_IMAGE" >> "$GITHUB_ENV"
+          else
+            docker build --platform "${{ matrix.platform }}" \
+              -f nginx/openresty-base.dockerfile --tag "$BASE_IMAGE" ./nginx
+            echo "BASE_IMAGE=$BASE_IMAGE" >> "$GITHUB_ENV"
+            echo "BASE_SKIP_PULL=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build RPM
+        run: |
+          packaging/build-rpm.sh --engine docker --arch "${{ matrix.arch }}" \
+            --base-image "$BASE_IMAGE" ${BASE_SKIP_PULL:+--skip-pull} \
+            --version "${{ steps.version.outputs.version }}" \
+            --release 1 \
+            --reported "${{ steps.version.outputs.reported }}" \
+            --out rpm-out
+
+      - name: Upload workflow artifact
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nginx-webdav-rpm-${{ matrix.arch }}
+          path: rpm-out/*.rpm
+
+      - name: Upload RPMs to the release
+        if: github.event_name == 'release'
+        run: gh release upload "${{ github.ref_name }}" rpm-out/*.rpm --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

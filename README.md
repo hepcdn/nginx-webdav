@@ -49,6 +49,46 @@ This allows authenticated users to view the cluster topology and access files vi
 
 The full list of json configuration settings can be seen in `nginx/lua/config.lua`
 
+### Installing from an RPM (RHEL 9, AlmaLinux 9, Rocky Linux 9)
+
+GitHub releases also publish RPMs (`nginx-webdav-<version>-1.el9.x86_64.rpm`
+and `…aarch64.rpm`) as release assets. The RPM bundles the same patched
+OpenResty build the container image uses (extracted from the container base
+image at build time) plus this gateway's Lua application, installed as the
+`nginx-webdav` systemd service:
+
+```sh
+sudo dnf install ./nginx-webdav-<version>-1.el9.x86_64.rpm
+sudo systemctl enable --now nginx-webdav
+```
+
+Configuration lives in `/etc/sysconfig/nginx-webdav` — the same knob names
+as the container environment variables listed above (defaults come from
+`/usr/libexec/nginx-webdav/docker-entrypoint.sh`) — plus
+`/etc/nginx/lua/config.json` for the JSON settings. Edit, then
+`sudo systemctl restart nginx-webdav`. Access logs go to
+`/usr/local/openresty/nginx/logs/` (rotated via logrotate); error output and
+the gateway's own logs go to the journal (`journalctl -u nginx-webdav`).
+
+Notes:
+- Requires a current EL9 update set: the OpenResty build links against the
+  OpenSSL 3.5 backport shipped in recent EL9 updates (dnf resolves this
+  automatically as a package dependency).
+- The service starts a private `dnsmasq` on port 5353 (the shipped config
+  resolves through it so `/etc/hosts` is honored, same as in the container).
+  If `avahi-daemon` is bound to UDP 5353, disable it
+  (`sudo systemctl disable --now avahi-daemon`).
+- The service runs as root: the gateway reads hostcert/hostkey from
+  `/etc/grid-security/` and sets per-user ownership on uploaded files.
+- Open your port in the firewall, e.g.
+  `sudo firewall-cmd --permanent --add-port=8080/tcp && sudo firewall-cmd --reload`.
+- SELinux: the service runs as an unconfined systemd service; a policy
+  module may be added later.
+- Build an RPM locally (needs only docker or podman):
+  `packaging/build-rpm.sh --base-image ghcr.io/hepcdn/nginx-webdav-base:<base-tag>`
+  where `<base-tag>` is derived as in `.github/workflows/cd.yml`
+  (`resty-<RESTY_VERSION>-<sha256 of nginx/openresty-base.dockerfile>`).
+
 
 ## Development Instructions
 
