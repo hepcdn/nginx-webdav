@@ -20,7 +20,7 @@
 # Containers with a restart policy come back on their own.
 # Exit 0 when containerd is reachable again; 1 on timeout/failure.
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
 RD_APP_BIN='Rancher Desktop.app/Contents/MacOS/Rancher Desktop'
 RD_LIMACTL='Rancher Desktop.app/Contents/Resources/resources/darwin/lima/bin/limactl'

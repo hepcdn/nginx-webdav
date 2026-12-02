@@ -23,7 +23,7 @@
 # written to files (never process argv), and container-to-container traffic
 # avoids the host's intermittently flaky docker port publishing.
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
 SKIP_BUILD="${SKIP_BUILD:-0}"
 PAYLOAD_KB="${PAYLOAD_KB:-16}"

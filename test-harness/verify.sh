@@ -27,7 +27,7 @@
 # '***' by this environment's credential redaction layer, which made every
 # such request fail with 401 "invalid jwt: invalid jwt string".
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
 mkdir -p run/tok
 fail() { echo "FAIL: $*" >&2; exit 1; }
