@@ -41,6 +41,30 @@ The container is configurable via several environment variables:
 
 See `nginx/docker-entrypoint.sh` for further details.
 
+### Keeping hosts current automatically (`deploy/hepcdn-run.sh`)
+
+Most origins should run containerized *and* stay on the latest release.
+`deploy/hepcdn-run.sh` is a small supervisor for exactly that: it resolves the
+newest GitHub release (no API rate limits — it follows the `releases/latest`
+redirect), and when that release is newer than what is running, it pulls the
+matching image and cleanly restarts the container (SIGTERM with a grace
+period). Works with podman, docker, or apptainer (auto-detected).
+
+Install as a systemd service in one line (as root):
+
+```sh
+curl -fsSL https://hepcdn.github.io/nginx-webdav/run.sh \
+  | sudo bash -s -- install --server-name $(hostname -f)
+```
+
+That writes `/usr/local/bin/hepcdn-run.sh`, an editable
+`/etc/sysconfig/hepcdn-run` (port, data dir, engine, SSL env, version pin),
+and enables `hepcdn-run.service`, which checks hourly and self-heals a crashed
+container on the same pass. Without systemd, run `hepcdn-run.sh run` under any
+supervisor, or `hepcdn-run.sh check` from cron. `status`, `restart`, and
+`stop` do what they say. Set `HEPCDN_TAG=v0.5.2` to pin a host (or a whole
+site) to a specific release.
+
 You can also bind-mount a json configuration file at `/etc/nginx/lua/config.json` 
 to set additional configuration options, including secrets needed to join a cluster:
 ```json
