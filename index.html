@@ -1,28 +1,273 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="en">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HEPCDN nginx-webdav &mdash; yum repository</title>
+<title>HEPCDN nginx-webdav — install</title>
+<meta name="description" content="HEPCDN's WebDAV origin server: OIDC/WLCG-authenticated data serving with cluster discovery and third-party copy. Install via container, RPM/yum, or source.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
- body{font-family:system-ui,sans-serif;max-width:46rem;margin:3rem auto;padding:0 1rem;line-height:1.55;color:#24292f}
- code,pre{background:#f6f8fa;border-radius:6px;font-size:.92em}
- code{padding:.15em .35em}pre{padding:1em;overflow:auto}pre code{padding:0}
- a{color:#0969da}h1{border-bottom:1px solid #d0d7de;padding-bottom:.3em}
- .muted{color:#57606a}
-</style></head><body>
-<h1>HEPCDN nginx-webdav &mdash; yum repository</h1>
-<p>RPMs for RHEL&nbsp;9 and clones (AlmaLinux, Rocky), published automatically
-from <a href="https://github.com/hepcdn/nginx-webdav/releases">GitHub releases</a>
-of <a href="https://github.com/hepcdn/nginx-webdav">hepcdn/nginx-webdav</a>.</p>
-<h2>Enable the repository</h2>
-<pre><code>sudo dnf config-manager --add-repo https://hepcdn.github.io/nginx-webdav/nginx-webdav.repo
-sudo dnf install nginx-webdav
-sudo systemctl enable --now nginx-webdav</code></pre>
-<h2>Repository layout</h2>
-<ul>
-<li><a href="rpm/el9/x86_64/repodata/repomd.xml">rpm/el9/x86_64/</a></li>
-<li><a href="rpm/el9/aarch64/repodata/repomd.xml">rpm/el9/aarch64/</a></li>
-</ul>
-<p class="muted">Every published GitHub release is mirrored here by the
-<code>rpm-repo.yml</code> workflow. Packages are currently unsigned
-(<code>gpgcheck=0</code>).</p>
-</body></html>
+  :root{
+    --bg:#0b0d10; --panel:#12161b; --inset:#0a0d11;
+    --ink:#e8e5df; --muted:#9b988f; --faint:#6d6b64;
+    --line:#242b33; --line-soft:#1a2128;
+    --accent:#f0a63c; --accent-dim:#c8873a; --accent-ink:#14100a;
+    --ok:#5cb98c;
+    --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+    --sans:"IBM Plex Sans",system-ui,sans-serif;
+    --r:8px;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);
+    font-size:16.5px;line-height:1.6;
+    background-image:linear-gradient(var(--line-soft) 1px,transparent 1px),
+                     linear-gradient(90deg,var(--line-soft) 1px,transparent 1px);
+    background-size:72px 72px;background-position:-1px -1px;
+  }
+  body::before{content:"";position:fixed;inset:0;pointer-events:none;
+    background:radial-gradient(ellipse 90% 55% at 18% -8%,rgba(240,166,60,.075),transparent 60%);}
+  .wrap{max-width:1060px;margin:0 auto;padding:0 1.5rem;position:relative}
+
+  header{border-bottom:1px solid var(--line);background:rgba(11,13,16,.88);backdrop-filter:blur(6px);
+    position:sticky;top:0;z-index:10}
+  header .wrap{display:flex;align-items:center;gap:1.25rem;height:58px}
+  .mark{font-family:var(--mono);font-weight:500;font-size:15px;letter-spacing:.02em;color:var(--ink);text-decoration:none}
+  .mark b{color:var(--accent);font-weight:500}
+  .mark span{color:var(--faint)}
+  nav{margin-left:auto;display:flex;gap:1.4rem;font-size:14.5px}
+  nav a{color:var(--muted);text-decoration:none}
+  nav a:hover,nav a:focus-visible{color:var(--ink)}
+
+  /* hero */
+  .hero{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:3rem;align-items:center;
+    padding:5.5rem 0 4.5rem}
+  .kicker{font-family:var(--mono);font-size:13px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);margin:0 0 1rem}
+  h1{font-size:clamp(2.3rem,4.6vw,3.3rem);line-height:1.08;font-weight:600;letter-spacing:-.015em;margin:0 0 1.1rem}
+  h1 em{font-style:normal;color:var(--accent)}
+  .lede{color:var(--muted);font-size:1.08rem;max-width:40ch;margin:0 0 2rem;text-wrap:pretty}
+  .cta{display:flex;gap:.8rem;flex-wrap:wrap}
+  .btn{display:inline-block;padding:.62rem 1.15rem;border-radius:var(--r);font-weight:500;font-size:15px;
+    text-decoration:none;border:1px solid var(--line);color:var(--ink);background:var(--panel);transition:border-color .15s}
+  .btn:hover,.btn:focus-visible{border-color:var(--accent-dim)}
+  .btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+  .btn.primary:hover{filter:brightness(1.08)}
+
+  /* code blocks */
+  .term{background:var(--inset);border:1px solid var(--line);border-radius:10px;overflow:hidden;
+    box-shadow:0 14px 40px rgba(0,0,0,.45)}
+  .term .bar{display:flex;align-items:center;padding:.5rem .85rem;border-bottom:1px solid var(--line-soft);
+    font-family:var(--mono);font-size:12px;color:var(--faint)}
+  .term .bar .dots{display:flex;gap:6px;margin-right:.7rem}
+  .term .bar .dots i{width:10px;height:10px;border-radius:50%;background:var(--line);display:block}
+  .copy{margin-left:auto;background:none;border:1px solid var(--line);border-radius:6px;color:var(--muted);
+    font-family:var(--mono);font-size:11.5px;padding:.18rem .55rem;cursor:pointer}
+  .copy:hover{color:var(--ink);border-color:var(--accent-dim)}
+  .copy.done{color:var(--ok);border-color:var(--ok)}
+  pre{margin:0;padding:1rem 1.1rem;overflow-x:auto;font-family:var(--mono);font-size:13.5px;line-height:1.75}
+  pre .p{color:var(--faint);user-select:none}   /* prompt */
+  pre .c{color:var(--faint)}                     /* comment */
+  pre .k{color:var(--accent)}                    /* key token */
+  pre .o{color:var(--ok)}
+  code{font-family:var(--mono);font-size:.92em}
+
+  /* recipes */
+  section h2{font-size:1.35rem;font-weight:600;letter-spacing:-.01em;margin:0 0 .4rem}
+  .sub{color:var(--muted);margin:0 0 2.4rem;max-width:62ch}
+  .recipe{display:grid;grid-template-columns:150px minmax(0,1fr);gap:2rem;padding:2.4rem 0;
+    border-top:1px solid var(--line-soft)}
+  .recipe .num{font-family:var(--mono);font-size:13px;color:var(--accent);padding-top:.35rem}
+  .recipe h3{margin:.1rem 0 .45rem;font-size:1.18rem;font-weight:600}
+  .recipe p{margin:0 0 1rem;color:var(--muted);max-width:58ch;text-wrap:pretty}
+  .recipe .note{font-size:13.5px;color:var(--faint);margin:.75rem 0 0}
+  .recipe .note a{color:var(--muted)}
+  .tag{display:inline-block;font-family:var(--mono);font-size:11.5px;color:var(--muted);border:1px solid var(--line);
+    border-radius:99px;padding:.1rem .6rem;margin-left:.55rem;vertical-align:2px}
+
+  /* repo strip */
+  .strip{display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin-top:.5rem}
+  .strip .term pre{font-size:12.5px}
+
+  /* why list */
+  .why{display:grid;grid-template-columns:1fr 1fr;gap:.2rem 3rem;margin:0;padding:0;list-style:none}
+  .why li{padding:.85rem 0;border-top:1px solid var(--line-soft);color:var(--muted)}
+  .why li b{display:block;color:var(--ink);font-weight:600;margin-bottom:.1rem}
+  .why li code{color:var(--accent-dim)}
+
+  footer{border-top:1px solid var(--line);margin-top:4.5rem;padding:2.2rem 0 3rem;color:var(--faint);font-size:14px}
+  footer .wrap{display:flex;gap:1.6rem;flex-wrap:wrap;align-items:center}
+  footer a{color:var(--muted);text-decoration:none}
+  footer a:hover{color:var(--ink)}
+
+  @media (max-width:880px){
+    .hero{grid-template-columns:1fr;padding-top:3.5rem;gap:2.2rem}
+    .recipe{grid-template-columns:1fr;gap:.8rem}
+    .strip{grid-template-columns:1fr}
+    .why{grid-template-columns:1fr}
+    nav{gap:1rem}
+  }
+</style>
+</head>
+<body>
+
+<header><div class="wrap">
+  <a class="mark" href="."><b>hepcdn</b>/nginx-webdav</a>
+  <nav>
+    <a href="https://github.com/hepcdn/nginx-webdav">GitHub</a>
+    <a href="https://github.com/hepcdn/nginx-webdav/releases">Releases</a>
+    <a href="https://github.com/hepcdn/nginx-webdav/pkgs/container/nginx-webdav">Registry</a>
+  </nav>
+</div></header>
+
+<main class="wrap">
+
+  <div class="hero">
+    <div>
+      <p class="kicker">WebDAV origin for scientific data</p>
+      <h1>Serve petabytes<br>like a <em>cdn</em>.</h1>
+      <p class="lede">nginx-webdav is HEPCDN's origin server: OpenResty/Nginx that speaks
+        WLCG/OIDC bearer tokens, discovers peers by gossip, and moves data between
+        sites with third-party copy. One binary, one service.</p>
+      <div class="cta">
+        <a class="btn primary" href="#rpm">Install the RPM</a>
+        <a class="btn" href="#container">Run the container</a>
+      </div>
+    </div>
+    <div class="term" aria-label="Quick install commands">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span>bash
+        <button class="copy" data-copy="#q1">copy</button></div>
+      <pre id="q1"><span class="c"># RHEL 9 / AlmaLinux / Rocky</span>
+sudo dnf config-manager --add-repo \
+  <span class="k">https://hepcdn.github.io/nginx-webdav/nginx-webdav.repo</span>
+sudo dnf install <span class="o">nginx-webdav</span>
+
+<span class="c"># …or containers (podman works the same)</span>
+docker pull <span class="k">ghcr.io/hepcdn/nginx-webdav</span>:latest</pre>
+    </div>
+  </div>
+
+  <section id="ways">
+    <h2>Three ways in</h2>
+    <p class="sub">Pick whichever matches where you are: a laptop for a look,
+      a RHEL-family host for a real origin, a container for orchestration.</p>
+
+    <div class="recipe" id="container">
+      <div class="num">01 · container</div>
+      <div>
+        <h3>Docker / Podman<span class="tag">works today</span></h3>
+        <p>The reference deployment. Bind-mount your data tree and the GRID
+          trust anchors; configure with environment variables.</p>
+        <div class="term"><div class="bar">bash
+          <button class="copy" data-copy="#c1">copy</button></div>
+<pre id="c1"><span class="p">$ </span>docker run -d -p 8080:8080 \
+    -v /srv/data:/var/www/webdav \
+    -v /etc/grid-security:/etc/grid-security:ro \
+    -e SERVER_NAME=origin.example.org \
+    ghcr.io/hepcdn/nginx-webdav:latest
+<span class="p">$ </span>curl localhost:8080/webdav_health</pre></div>
+        <p class="note">SSL and the full env-var list: <a href="https://github.com/hepcdn/nginx-webdav#readme">README</a>.</p>
+      </div>
+    </div>
+
+    <div class="recipe" id="rpm">
+      <div class="num">02 · rpm / yum</div>
+      <div>
+        <h3>dnf on RHEL 9 &amp; clones<span class="tag">el9 · x86_64 · aarch64</span></h3>
+        <p>The same OpenResty build as the container, packaged with a systemd
+          unit (<code>nginx-webdav.service</code>). This site <em>is</em> the yum
+          repository — every GitHub release is mirrored here automatically.</p>
+        <div class="term"><div class="bar">bash
+          <button class="copy" data-copy="#r1">copy</button></div>
+<pre id="r1"><span class="p">$ </span>sudo dnf config-manager --add-repo \
+    <span class="k">https://hepcdn.github.io/nginx-webdav/nginx-webdav.repo</span>
+<span class="p">$ </span>sudo dnf install nginx-webdav
+<span class="p">$ </span>sudo systemctl enable --now nginx-webdav</pre></div>
+        <p class="note">Config lives in <code>/etc/sysconfig/nginx-webdav</code> — same
+          names as the container env vars. Packages are unsigned for now
+          (<code>gpgcheck=0</code>). The index mirrors published releases; grab a
+          build directly from <a href="https://github.com/hepcdn/nginx-webdav/releases">releases</a>
+          if this list is still catching up.</p>
+      </div>
+    </div>
+
+    <div class="recipe" id="source">
+      <div class="num">03 · source</div>
+      <div>
+        <h3>Build it yourself</h3>
+        <p>The gateway is Lua on OpenResty — reading the source is the fastest
+          tour. Container images and the RPM can both be built from a checkout.</p>
+        <div class="term"><div class="bar">bash
+          <button class="copy" data-copy="#s1">copy</button></div>
+<pre id="s1"><span class="p">$ </span>git clone https://github.com/hepcdn/nginx-webdav.git
+<span class="p">$ </span>cd nginx-webdav &amp;&amp; pip install -r tests/requirements.txt
+<span class="p">$ </span>pytest tests/          <span class="c"># drives the real service in a container</span>
+<span class="c"># RPM from the checkout (needs docker or podman):</span>
+<span class="p">$ </span>packaging/build-rpm.sh \
+    --base-image ghcr.io/hepcdn/nginx-webdav-base:resty-1.31.8.1-cb221b1230c6</pre></div>
+        <p class="note">The test suite builds the image, starts the gateway, and exercises
+          auth, CRUD, gossip and TPC over HTTPS.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>What you get</h2>
+    <p class="sub">The parts that make it a science origin rather than nginx with WebDAV on:</p>
+    <ul class="why">
+      <li><b>Token-native auth</b>WLCG JWT / OIDC bearer tokens (CMS IAM and friends), scope-based read/write per directory.</li>
+      <li><b>Cluster discovery</b>Peers find each other by gossip; the site list converges without a central registry.</li>
+      <li><b>Third-party copy</b>Move data between origins — HTTP <code>COPY</code> with a <code>Destination</code> header, verified byte for byte.</li>
+      <li><b>Small and inspectable</b>OpenResty + Lua in one thin image; the whole gateway is readable in an afternoon.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Repository details</h2>
+    <p class="sub">Point any EL9 package manager, image builder, or curious human at:</p>
+    <div class="strip">
+      <div class="term"><div class="bar">nginx-webdav.repo
+        <button class="copy" data-copy="#p1">copy</button></div>
+<pre id="p1">[hepcdn-nginx-webdav]
+name=HEPCDN nginx-webdav (el9)
+baseurl=<span class="k">https://hepcdn.github.io/nginx-webdav/rpm/el9/$basearch/</span>
+enabled=1
+gpgcheck=0</pre></div>
+      <div class="term"><div class="bar">verify the metadata
+        <button class="copy" data-copy="#p2">copy</button></div>
+<pre id="p2">curl -sO <span class="k">https://hepcdn.github.io/nginx-webdav/nginx-webdav.repo</span>
+<span class="c"># repodata (x86_64 / aarch64):</span>
+…/rpm/el9/x86_64/repodata/repomd.xml
+…/rpm/el9/aarch64/repodata/repomd.xml</pre></div>
+    </div>
+  </section>
+
+</main>
+
+<footer><div class="wrap">
+  <span class="mark"><b>hepcdn</b>/nginx-webdav</span>
+  <a href="https://github.com/hepcdn/nginx-webdav">source</a>
+  <a href="https://github.com/hepcdn/nginx-webdav/issues">issues</a>
+  <a href="https://github.com/hepcdn/nginx-webdav/releases">releases</a>
+  <a href="rpm/el9/x86_64/repodata/repomd.xml">repodata x86_64</a>
+  <a href="rpm/el9/aarch64/repodata/repomd.xml">repodata aarch64</a>
+  <span style="margin-left:auto">RPMs &amp; images built by CI, served over HTTPS.</span>
+</div></footer>
+
+<script>
+document.querySelectorAll('.copy').forEach(function(btn){
+  btn.addEventListener('click', function(){
+    var el = document.querySelector(btn.dataset.copy);
+    var text = el.innerText.replace(/^\$\s/gm,'');
+    navigator.clipboard.writeText(text).then(function(){
+      btn.textContent='copied'; btn.classList.add('done');
+      setTimeout(function(){btn.textContent='copy'; btn.classList.remove('done');},1400);
+    });
+  });
+});
+</script>
+</body>
+</html>
