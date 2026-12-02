@@ -24,7 +24,8 @@ The container is configurable via several environment variables:
 - `SSL_HOST_CERT` (default: `/etc/grid-security/hostcert.pem`)
 - `SSL_HOST_KEY` (default: `/etc/grid-security/hostkey.pem`)
 - `SSL_CERT_DIR` (default: `/etc/grid-security/certificates`)
-- `DEBUG` (true/false, default: false)
+- `DEBUG` (true/false, default: false) — verbose logging only; does not affect the Lua bytecode cache
+- `LUA_CODE_CACHE` (`on`/`off`, default: `on`) — `off` rebuilds the Lua VM per request for live Lua editing. Development only: per-worker Lua state (e.g. the per-user file-ownership map) is reset every request and fails loudly while the cache is off
 
 See `nginx/docker-entrypoint.sh` for further details.
 

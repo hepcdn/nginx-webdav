@@ -9,6 +9,7 @@ SSL_HOST_KEY=${SSL_HOST_KEY:-/etc/grid-security/hostkey.pem}
 SSL_CERT_DIR=${SSL_CERT_DIR:-/etc/grid-security/certificates}
 IPV4ONLY=${IPV4ONLY:-false}
 DEBUG=${DEBUG:-false}
+LUA_CODE_CACHE=${LUA_CODE_CACHE:-on}
 
 if [ "$USE_SSL" == "true" ]; then
   # If $SERVER_ADDRESS is not set, autogenerate it with a guess
@@ -51,13 +52,24 @@ if [ "$DEBUG" == "true" ]; then
   # real server.
   cat <<EOF >> /etc/nginx/conf.d/site.conf
 error_log stderr info;
-lua_code_cache off;
 EOF
   echo "Debug mode enabled"
 else
   cat <<EOF >> /etc/nginx/conf.d/site.conf
 error_log stderr warn;
 EOF
+fi
+
+# Verbose logging (DEBUG) and disabling the Lua bytecode cache are separate
+# knobs: lua_code_cache off rebuilds the Lua VM per request, which resets
+# every module-level cache and breaks features that keep per-worker state
+# (e.g. the frozen per-user file-ownership map). Sites must never run with
+# the cache off; it exists only for live Lua editing during development.
+if [ "$LUA_CODE_CACHE" == "off" ]; then
+  cat <<EOF >> /etc/nginx/conf.d/site.conf
+lua_code_cache off;
+EOF
+  echo "WARNING: Lua code cache disabled (LUA_CODE_CACHE=off): modules are re-required per request and per-worker Lua state is reset. Development only."
 fi
 
 export SSL_CERT_DIR=$SSL_CERT_DIR
