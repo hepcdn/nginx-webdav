@@ -73,6 +73,21 @@ sudo systemctl enable --now nginx-webdav
 # later: sudo dnf update nginx-webdav
 ```
 
+Without `dnf config-manager` (minimal images, container builds), write the
+repository entry directly to `/etc/yum.repos.d/`:
+
+```ini
+# /etc/yum.repos.d/hepcdn-nginx-webdav.repo
+[hepcdn-nginx-webdav]
+name=HEPCDN nginx-webdav (el9)
+baseurl=https://hepcdn.github.io/nginx-webdav/rpm/el9/$basearch/
+enabled=1
+gpgcheck=0
+```
+
+then `sudo dnf install nginx-webdav` as above. (`gpgcheck=0` until releases
+are GPG-signed; `$basearch` covers x86_64 and aarch64.)
+
 Configuration lives in `/etc/sysconfig/nginx-webdav` — the same knob names
 as the container environment variables listed above (defaults come from
 `/usr/libexec/nginx-webdav/docker-entrypoint.sh`) — plus
