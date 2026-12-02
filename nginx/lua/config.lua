@@ -16,6 +16,20 @@ local Config = {
 
         -- Federation settings
         seed_peers = "", -- comma separated list of seed peers
+        -- Static upstream set for /redirect (comma separated probe-prefix
+        -- URLs, each ending in the endpoint to query, e.g.
+        -- https://node-eu-leaf-1:8080/webdav/ or
+        -- https://redirector-site-eu:8080/redirect/). When non-empty,
+        -- redirect queries go ONLY to these upstreams instead of the gossip
+        -- peer set -- this is what makes a redirector's selection set
+        -- hierarchical and deterministic (a site redirector probes its own
+        -- site's servers at /webdav; a regional redirector probes site
+        -- redirectors at /redirect). Empty (default) keeps the leaf
+        -- behavior: probe the gossip peers at /webdav, exactly as before.
+        -- NOTE: must be "" and never nil -- Config.load() only copies keys
+        -- that exist in Config.data, and a nil-valued key does not exist
+        -- for pairs(), so config.json values for it would be silently lost.
+        redirect_peers = "",
         gossip_delay = 10, -- in seconds
         gossip_fraction = 0.1, -- fraction of peers to gossip to
         gossip_max_failures = 5, -- max failures before removing a peer

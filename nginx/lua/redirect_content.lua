@@ -49,6 +49,14 @@ local function peer_query_file(peer, uri, token)
         ngx.log(ngx.NOTICE, "Found file on peer: ", peer)
         return {peer = peer, location = location}
     end
+    if res.status >= 300 and res.status < 400 and res.headers["location"] then
+        -- The upstream is itself a selector (a site redirector probed via
+        -- /redirect): its 3xx Location IS the answer. Safe to accept without
+        -- recursion in this topology: static upstreams never chain back
+        -- (regional -> site -> leaves only).
+        ngx.log(ngx.NOTICE, "Peer redirector ", peer, " selected: ", res.headers["location"])
+        return {peer = peer, location = res.headers["location"]}
+    end
     ngx.log(ngx.NOTICE, "Did not find file on peer: ", peer, " status: ", res.status)
     return {peer = peer, location = nil}
 end
@@ -64,11 +72,26 @@ if not token then
     ngx.status = ngx.HTTP_NOT_FOUND
     ngx.exit(ngx.OK)
 end
-local peers, _ = gossip.peers()
+local peers = {}
+-- Static mode (redirectors): redirect_peers entries are full probe-prefix
+-- URLs that already carry the endpoint (/webdav/ or /redirect/), so the
+-- relative request path is appended directly. Leaf mode: gossip peers are
+-- bare server URLs and get queried under the storage prefix.
+local static_upstreams = config.data.redirect_peers ~= ""
+if static_upstreams then
+    for peer in string.gmatch(config.data.redirect_peers, "[^,%s]+") do
+        peers[peer] = true
+    end
+else
+    -- single assignment truncates gossip.peers' second return value
+    -- (must not assign to a bare `_`, which would be a global write)
+    peers = gossip.peers()
+end
 ---@type table<string, ngx.thread>
 local threads = {}
 for peer, _ in pairs(peers) do
-    local co, err = ngx.thread.spawn(peer_query_file, peer, webdav_uri, token)
+    local co, err = ngx.thread.spawn(peer_query_file, peer,
+                                     static_upstreams and path or webdav_uri, token)
     if not co then
         ngx.log(ngx.ERR, "Failed to spawn thread: ", err)
     else
