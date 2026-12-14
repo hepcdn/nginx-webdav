@@ -158,3 +158,29 @@ def test_put_mkdir(
     response = httpx.put(path, headers=wlcg_create_header, content=data)
     assert_status(response, httpx.codes.INTERNAL_SERVER_ERROR)
     assert response.text == "failed to open file: /var/www/webdav/test_mkdir/blah.txt/more.txt: Not a directory\n"
+
+
+def test_put_larger_than_1mib(
+    nginx_server: str,
+    wlcg_create_header: dict[str, str],
+):
+    """Regression for issue #151: PUTs above nginx's 1 MiB default 413'd.
+
+    client_max_body_size is enforced against the location matched *before*
+    the internal `rewrite ... last` dispatches to /webdav_write, so the
+    large-upload limit must be set on the outer /webdav location (AGENTS.md:
+    "body-size limits belong on the outer /webdav location"). No other test
+    exceeds 1 MiB, which is how this shipped unnoticed once already.
+    """
+    path = f"{nginx_server}/test_big_file.bin"
+    # 2 MiB — comfortably over the 1m default, small enough for the tmpfs
+    data = bytes(bytearray(range(256))) * 8192
+    assert len(data) == 2 * 1024 * 1024
+
+    response = httpx.put(path, headers=wlcg_create_header, content=data, timeout=60)
+    assert_status(response, httpx.codes.CREATED)
+
+    response = httpx.get(path, headers=wlcg_create_header, timeout=60)
+    assert_status(response, httpx.codes.OK)
+    assert response.content == data
+
