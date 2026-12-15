@@ -39,7 +39,14 @@ The container is configurable via several environment variables:
 - `DEBUG` (true/false, default: false) — verbose logging only; does not affect the Lua bytecode cache
 - `LUA_CODE_CACHE` (`on`/`off`, default: `on`) — `off` rebuilds the Lua VM per request for live Lua editing. Development only: per-worker Lua state (e.g. the per-user file-ownership map) is reset every request and fails loudly while the cache is off
 
+- `WORKER_SHUTDOWN_TIMEOUT` (nginx time syntax, e.g. `4h`; default: unset, meaning no limit). How long a graceful stop waits for in-flight transfers before closing them. It also applies to config reloads.
+
 See `nginx/docker-entrypoint.sh` for further details.
+
+The image stops with SIGQUIT (graceful: in-flight transfers finish), so give
+`podman stop` a long timeout (`-t`) rather than relying on the 10 s default.
+For running under systemd with version upgrades that don't drop transfers, see
+[docs/deploy-quadlet.md](docs/deploy-quadlet.md).
 
 You can also bind-mount a json configuration file at `/etc/nginx/lua/config.json` 
 to set additional configuration options, including secrets needed to join a cluster:
