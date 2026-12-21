@@ -28,6 +28,16 @@ RUN yum groupinstall -y "Development Tools" \
 
 COPY set-default-verify-dir.patch .
 
+# Build flags beyond the defaults:
+#   --with-threads   thread pools, for "aio threads" (file reads off the event
+#                    loop; see /webdav_read in conf.d/include/locations.conf).
+#   --with-file-aio  Linux native AIO ("aio on"). Only effective together with
+#                    directio (O_DIRECT), so unused on network filesystems;
+#                    kept for sites with local disks.
+# kTLS needs no flag here: nginx links the system OpenSSL, which EL9 builds
+# with enable-ktls (--with-openssl-opt only applies when nginx compiles its
+# own OpenSSL via --with-openssl). It is switched on at runtime with
+# "ssl_conf_command Options KTLS" in docker-entrypoint.sh.
 RUN curl -Ol https://openresty.org/download/openresty-${RESTY_VERSION}.tar.gz \
     && tar -xzf openresty-${RESTY_VERSION}.tar.gz \
     && cd openresty-${RESTY_VERSION} \
@@ -39,8 +49,6 @@ RUN curl -Ol https://openresty.org/download/openresty-${RESTY_VERSION}.tar.gz \
         --with-http_v3_module \
         --with-threads \
         --with-file-aio \
-        --with-http_ssl_module \
-        --with-openssl-opt=enable-ktls \
         -j2 \
     && make -j$(nproc 2>/dev/null || echo 2) \
     && make install \
