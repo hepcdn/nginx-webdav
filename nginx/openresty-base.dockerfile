@@ -37,6 +37,10 @@ RUN curl -Ol https://openresty.org/download/openresty-${RESTY_VERSION}.tar.gz \
         --with-pcre-jit \
         --with-http_v2_module \
         --with-http_v3_module \
+        --with-threads \
+        --with-file-aio \
+        --with-http_ssl_module \
+        --with-openssl-opt=enable-ktls \
         -j2 \
     && make -j$(nproc 2>/dev/null || echo 2) \
     && make install \
