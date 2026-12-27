@@ -25,6 +25,8 @@ server {
     ssl_certificate_key $SSL_HOST_KEY;
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_ciphers         HIGH:!aNULL:!MD5;
+    # Needs the tls kernel module on the host
+    ssl_conf_command    Options KTLS;
 
     include /etc/nginx/conf.d/include/locations.conf;
 }
