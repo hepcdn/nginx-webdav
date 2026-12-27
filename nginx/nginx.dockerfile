@@ -47,5 +47,10 @@ RUN chgrp -R 0 /var/run/openresty/ && \
     chmod -R g=u /usr/local/openresty/nginx/logs
 
 COPY docker-entrypoint.sh /
+# SIGQUIT is nginx's graceful shutdown: stop accepting, finish in-flight
+# transfers, then exit. The default SIGTERM is a fast shutdown that cuts
+# uploads mid-write and leaves truncated files at their final paths.
+# Pair with a long stop timeout (podman stop -t / --stop-timeout).
+STOPSIGNAL SIGQUIT
 CMD ["nginx", "-g", "daemon off;"]
 ENTRYPOINT ["/docker-entrypoint.sh"]
